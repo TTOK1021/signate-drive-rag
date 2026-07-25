@@ -1,6 +1,6 @@
 """検索評価で使用する不変モデル。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from signate_drive_rag.domain.extracted_document import JsonValue
 
@@ -57,6 +57,7 @@ class QueryEvaluationResult:
     reciprocal_rank: float | None
     results: tuple[EvaluatedSearchResult, ...]
     notes: str
+    timing: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +85,15 @@ class SearchEvaluationSummary:
     rrf_k: int
     preview_chars: int
     report_results_per_query: int
+    retriever_name: str = "bm25"
+    mean_top1_score: float = 0.0
+    median_top1_score: float = 0.0
+    minimum_top1_score: float = 0.0
+    maximum_top1_score: float = 0.0
+    timing_seconds: dict[str, JsonValue] = field(default_factory=dict)
+    by_result_suffix: dict[str, int] = field(default_factory=dict)
+    by_result_parser: dict[str, int] = field(default_factory=dict)
+    by_result_unit_type: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
