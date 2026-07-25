@@ -108,6 +108,17 @@ def _summary_to_record(summary: SearchEvaluationSummary) -> dict[str, Any]:
         "hit_at_10_rate": summary.hit_at_10_rate,
         "mean_reciprocal_rank": summary.mean_reciprocal_rank,
         "queries_with_no_results": summary.queries_with_no_results,
+        "retriever_name": summary.retriever_name,
+        "top1_score": {
+            "mean": summary.mean_top1_score,
+            "median": summary.median_top1_score,
+            "min": summary.minimum_top1_score,
+            "max": summary.maximum_top1_score,
+        },
+        "timing_seconds": summary.timing_seconds,
+        "by_result_suffix": dict(sorted(summary.by_result_suffix.items())),
+        "by_result_parser": dict(sorted(summary.by_result_parser.items())),
+        "by_result_unit_type": dict(sorted(summary.by_result_unit_type.items())),
         "index_source_sha256": summary.index_source_sha256,
         "query_file_sha256": summary.query_file_sha256,
         "parameters": {
@@ -135,6 +146,7 @@ def _query_result_to_record(query_result: QueryEvaluationResult) -> dict[str, An
         "first_relevant_rank": query_result.first_relevant_rank,
         "reciprocal_rank": query_result.reciprocal_rank,
         "notes": query_result.notes,
+        "timing": dict(sorted(query_result.timing.items())),
         "results": [_evaluated_result_to_record(result) for result in query_result.results],
     }
 
@@ -209,7 +221,7 @@ def _build_report_markdown(result: SearchEvaluationResult) -> str:
     """人が確認しやすいMarkdownレポートを作成する。"""
     summary = result.summary
     lines = [
-        "# BM25検索評価レポート",
+        f"# {summary.retriever_name.upper()}検索評価レポート",
         "",
         "## 全体結果",
         "",

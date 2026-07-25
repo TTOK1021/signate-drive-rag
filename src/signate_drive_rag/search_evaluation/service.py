@@ -1,6 +1,8 @@
 """BM25検索結果を複数質問で評価する処理。"""
 
-from collections import defaultdict
+import statistics
+from collections import Counter, defaultdict
+from typing import cast
 
 from signate_drive_rag.domain.extracted_document import JsonValue
 from signate_drive_rag.retrieval import Retriever
@@ -45,6 +47,7 @@ class SearchEvaluationService:
         rrf_k: int,
         preview_chars: int,
         report_results_per_query: int,
+        retriever_name: str = "bm25",
     ) -> SearchEvaluationResult:
         """質問入力順に検索し、質問単位と全体の指標を計算する。"""
         if top_k <= 0:
@@ -59,6 +62,7 @@ class SearchEvaluationService:
             rrf_k=rrf_k,
             preview_chars=preview_chars,
             report_results_per_query=report_results_per_query,
+            retriever_name=retriever_name,
         )
         return SearchEvaluationResult(query_results=query_results, summary=summary)
 
@@ -70,6 +74,7 @@ class SearchEvaluationService:
     ) -> QueryEvaluationResult:
         """1質問の検索結果に評価情報を付ける。"""
         search_results = self._retriever.search(query.query, top_k=top_k)
+        timing = _last_timing_record(self._retriever)
         evaluated_results = tuple(
             _to_evaluated_result(
                 search_result,
@@ -92,6 +97,7 @@ class SearchEvaluationService:
                 reciprocal_rank=None,
                 results=evaluated_results,
                 notes=query.notes,
+                timing=timing,
             )
 
         first_relevant_rank = _first_relevant_rank(evaluated_results)
@@ -109,6 +115,7 @@ class SearchEvaluationService:
             reciprocal_rank=reciprocal_rank,
             results=evaluated_results,
             notes=query.notes,
+            timing=timing,
         )
 
 
@@ -158,6 +165,7 @@ def _build_summary(
     rrf_k: int,
     preview_chars: int,
     report_results_per_query: int,
+    retriever_name: str,
 ) -> SearchEvaluationSummary:
     """質問単位の結果から全体サマリーを構築する。"""
     auto_results = tuple(result for result in query_results if result.is_auto_evaluated)
@@ -191,6 +199,15 @@ def _build_summary(
         rrf_k=rrf_k,
         preview_chars=preview_chars,
         report_results_per_query=report_results_per_query,
+        retriever_name=retriever_name,
+        mean_top1_score=_score_stat(query_results, "mean"),
+        median_top1_score=_score_stat(query_results, "median"),
+        minimum_top1_score=_score_stat(query_results, "min"),
+        maximum_top1_score=_score_stat(query_results, "max"),
+        timing_seconds=_build_timing_summary(query_results),
+        by_result_suffix=_count_top_results(query_results, "suffix"),
+        by_result_parser=_count_top_results(query_results, "parser_name"),
+        by_result_unit_type=_count_top_results(query_results, "unit_type"),
     )
 
 
@@ -237,3 +254,90 @@ def _rate(count: int, denominator: int) -> float:
     if denominator == 0:
         return 0.0
     return count / denominator
+
+
+def _last_timing_record(retriever: object) -> dict[str, float]:
+    """Retriever固有の計測情報がある場合だけ、評価結果へ取り込む。"""
+    timing = getattr(retriever, "last_timing", None)
+    if timing is None:
+        return {}
+    to_record = getattr(timing, "to_record", None)
+    if not callable(to_record):
+        return {}
+    value = to_record()
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: float(item)
+        for key, item in value.items()
+        if isinstance(key, str) and isinstance(item, int | float)
+    }
+
+
+def _score_stat(query_results: tuple[QueryEvaluationResult, ...], name: str) -> float:
+    """score尺度はRetrieverごとなので、単一評価内の分布だけを出す。"""
+    scores = [result.results[0].score for result in query_results if result.results]
+    if not scores:
+        return 0.0
+    if name == "mean":
+        return statistics.fmean(scores)
+    if name == "median":
+        return float(statistics.median(scores))
+    if name == "min":
+        return min(scores)
+    if name == "max":
+        return max(scores)
+    raise ValueError(f"未対応の統計量です: {name}")
+
+
+def _build_timing_summary(query_results: tuple[QueryEvaluationResult, ...]) -> dict[str, JsonValue]:
+    """評価の再現性確認に必要な時間統計をquery単位の記録から集計する。"""
+    timing_keys = sorted({key for result in query_results for key in result.timing})
+    summary: dict[str, JsonValue] = {}
+    for key in timing_keys:
+        values = [result.timing[key] for result in query_results if key in result.timing]
+        summary[key] = cast(JsonValue, _timing_stats(values))
+    return summary
+
+
+def _timing_stats(values: list[float]) -> dict[str, float]:
+    sorted_values = sorted(values)
+    if not sorted_values:
+        return {"mean": 0.0, "median": 0.0, "p95": 0.0, "max": 0.0}
+    p95_index = min(len(sorted_values) - 1, int((len(sorted_values) - 1) * 0.95))
+    return {
+        "mean": statistics.fmean(sorted_values),
+        "median": float(statistics.median(sorted_values)),
+        "p95": sorted_values[p95_index],
+        "max": max(sorted_values),
+    }
+
+
+def _count_top_results(
+    query_results: tuple[QueryEvaluationResult, ...],
+    field_name: str,
+) -> dict[str, int]:
+    """検索結果の偏りを見るため、各queryのtop1だけを決定的に集計する。"""
+    counter: Counter[str] = Counter()
+    for query_result in query_results:
+        if not query_result.results:
+            continue
+        top_result = query_result.results[0]
+        if field_name == "suffix":
+            value = top_result.metadata.get("suffix")
+            key = (
+                value
+                if isinstance(value, str) and value
+                else _suffix_from_path(top_result.relative_path)
+            )
+        else:
+            raw_value = getattr(top_result, field_name)
+            key = raw_value if isinstance(raw_value, str) and raw_value else ""
+        counter[key] += 1
+    return dict(sorted(counter.items()))
+
+
+def _suffix_from_path(relative_path: str) -> str:
+    if "." not in relative_path:
+        return ""
+    return "." + relative_path.rsplit(".", 1)[1].lower()

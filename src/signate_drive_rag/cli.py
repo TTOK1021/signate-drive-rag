@@ -29,6 +29,14 @@ from signate_drive_rag.corpus_rebuild import (
     RebuildCorpusOptions,
     RebuildCorpusService,
 )
+from signate_drive_rag.dense_index import (
+    DenseBuildProgress,
+    DenseIndexBuilder,
+    DenseIndexError,
+    load_dense_index,
+    save_dense_index,
+)
+from signate_drive_rag.dense_retrieval import DenseRetriever, DenseSearchTiming
 from signate_drive_rag.docling_poc import (
     DoclingConfigurationError,
     DoclingConversionAdapter,
@@ -49,6 +57,20 @@ from signate_drive_rag.document_diagnostics.service import (
     parse_diagnostic_formats,
 )
 from signate_drive_rag.domain import SourceFile
+from signate_drive_rag.embedding import (
+    DEFAULT_EMBEDDING_MODEL_NAME,
+    DEFAULT_EMBEDDING_MODEL_REVISION,
+    DEFAULT_EMBEDDING_PROFILE,
+    EmbeddingModelOptions,
+    SentenceTransformerDenseEmbeddingModel,
+    resolve_embedding_device_and_dtype,
+)
+from signate_drive_rag.embedding.model_store import (
+    EmbeddingModelPrepareError,
+)
+from signate_drive_rag.embedding.model_store import (
+    prepare_embedding_model as prepare_embedding_model_artifacts,
+)
 from signate_drive_rag.extraction import ExtractionService, save_extraction_result
 from signate_drive_rag.ingestion import discover_files, discover_files_with_ignored
 from signate_drive_rag.ingestion.parser_registry import create_default_parser_registry
@@ -60,6 +82,7 @@ from signate_drive_rag.retrieval import (
     Bm25Retriever,
     RetrievalIndexError,
     RetrievalInputError,
+    Retriever,
     SearchInputError,
     build_bm25_index,
     calculate_file_sha256,
@@ -67,6 +90,12 @@ from signate_drive_rag.retrieval import (
     load_retrieval_chunks,
     save_bm25_index,
     save_search_results,
+)
+from signate_drive_rag.retrieval.models import SearchResult
+from signate_drive_rag.retrieval_comparison import (
+    RetrieverComparisonInputError,
+    compare_retriever_evaluations,
+    save_retriever_comparison,
 )
 from signate_drive_rag.search_evaluation import (
     SearchEvaluationInputError,
@@ -79,6 +108,42 @@ from signate_drive_rag.search_evaluation import (
 DEFAULT_DISPLAY_SUFFIXES = (".pdf", ".xlsx", ".docx", ".pptx", ".py", ".ipynb")
 OTHER_EXTENSION_LABEL = "その他"
 NO_EXTENSION_LABEL = "拡張子なし"
+_DENSE_PROGRESS_LABELS = {
+    "building_inputs": "埋め込み入力・token数を準備",
+    "encoding": "埋め込みベクトルを生成",
+    "validating_vectors": "埋め込みベクトルを検証",
+    "building_faiss_index": "FAISSインデックスを構築",
+    "building_payloads": "検索payloadを構築",
+    "validating_index": "FAISSインデックスを検証",
+}
+
+
+class _DenseBuildProgressReporter:
+    """長時間処理を追跡でき、かつ大量の行を出さない粒度で進捗を表示する。"""
+
+    def __init__(self) -> None:
+        self._last_buckets: dict[str, int] = {}
+
+    def __call__(self, progress: DenseBuildProgress) -> None:
+        total_items = progress.total_items
+        if total_items == 0:
+            percentage = 100.0
+            bucket = 20
+        else:
+            percentage = progress.processed_items / total_items * 100
+            bucket = min(20, int(percentage // 5))
+        if self._last_buckets.get(progress.stage) == bucket:
+            return
+        self._last_buckets[progress.stage] = bucket
+        label = _DENSE_PROGRESS_LABELS.get(progress.stage, progress.stage)
+        batch_label = ""
+        if progress.batch_size is not None:
+            batch_label = f" batch_size={progress.batch_size}"
+        typer.echo(
+            f"{label}: {progress.processed_items:,}/{total_items:,} "
+            f"({percentage:.1f}%){batch_label}"
+        )
+
 
 app = typer.Typer(help="共有ドライブ向けRAGシステムの実行コマンド。")
 
@@ -435,6 +500,166 @@ def prepare_ocr_models(
     typer.echo("  manifest.json")
 
 
+@app.command("prepare-embedding-model")
+def prepare_embedding_model(
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="埋め込みモデルの保存先ディレクトリ。"),
+    ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
+    model_name: Annotated[
+        str,
+        typer.Option("--model-name", help="Hugging Face上の埋め込みモデル名。"),
+    ] = DEFAULT_EMBEDDING_MODEL_NAME,
+    revision: Annotated[
+        str,
+        typer.Option("--revision", help="取得するモデルrevision。"),
+    ] = DEFAULT_EMBEDDING_MODEL_REVISION,
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="既存モデル成果物を置き換える。"),
+    ] = False,
+) -> None:
+    """BGE-M3をローカル利用できる形で準備する。"""
+    try:
+        manifest = prepare_embedding_model_artifacts(
+            model_name=model_name,
+            revision=revision,
+            output_dir=model_dir,
+            overwrite=overwrite,
+        )
+    except EmbeddingModelPrepareError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    typer.echo("埋め込みモデル準備を完了しました")
+    typer.echo(f"モデルディレクトリ: {model_dir}")
+    typer.echo(f"モデル名: {manifest['model_name']}")
+    typer.echo(f"revision: {manifest['resolved_revision']}")
+    typer.echo("出力:")
+    typer.echo("  manifest.json")
+    typer.echo("  files.jsonl")
+    typer.echo("  model/")
+
+
+@app.command("build-dense-index")
+def build_dense_index(
+    chunks: Annotated[
+        Path,
+        typer.Option("--chunks", help="入力chunks.jsonlへのパス。"),
+    ],
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="prepare-embedding-modelで保存したモデルディレクトリ。"),
+    ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Dense indexの保存先ディレクトリ。"),
+    ] = Path("artifacts") / "indexes" / "dense",
+    embedding_profile: Annotated[
+        str,
+        typer.Option("--embedding-profile", help="embedding入力の組み立てprofile。"),
+    ] = DEFAULT_EMBEDDING_PROFILE,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="埋め込み実行デバイス。cpu/gpu/autoを指定する。"),
+    ] = "auto",
+    model_dtype: Annotated[
+        str,
+        typer.Option("--model-dtype", help="モデルdtype。auto/float32/float16/bfloat16。"),
+    ] = "auto",
+    batch_size: Annotated[
+        int,
+        typer.Option("--batch-size", help="文書embeddingの初期batch size。"),
+    ] = 8,
+    allow_truncation: Annotated[
+        bool,
+        typer.Option("--allow-truncation", help="長すぎる入力のモデル側truncateを許可する。"),
+    ] = False,
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="既存Dense indexを置き換える。"),
+    ] = False,
+    resume: Annotated[
+        bool,
+        typer.Option("--resume", help="既存の完了済みDense indexを再利用する。"),
+    ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict/--no-strict", help="vector normなどの検証エラーを失敗扱いにする。"),
+    ] = True,
+) -> None:
+    """chunks.jsonlからFAISS IndexFlatIPのDense indexを構築する。"""
+    try:
+        if overwrite and resume:
+            raise ValueError("--overwriteと--resumeは同時に指定できません。")
+        if resume and output_dir.exists():
+            loaded_index = load_dense_index(output_dir)
+            typer.echo("既存のDense indexを再利用しました")
+            typer.echo(f"出力ディレクトリ: {output_dir}")
+            typer.echo(f"登録vector数: {loaded_index.index.ntotal:,}")
+            return
+
+        typer.echo(f"チャンクを読み込んでいます: {chunks.resolve()}")
+        retrieval_chunks = load_retrieval_chunks(chunks)
+        typer.echo(f"チャンクを読み込みました: {len(retrieval_chunks):,}件")
+        typer.echo("入力ファイルのハッシュを計算しています。")
+        source_sha256 = calculate_file_sha256(chunks)
+        model_manifest = _load_embedding_model_manifest(model_dir)
+        resolved_device = resolve_embedding_device_and_dtype(device=device, model_dtype=model_dtype)
+        typer.echo(
+            "埋め込みモデルを読み込んでいます: "
+            f"device={resolved_device.resolved_device} "
+            f"dtype={resolved_device.model_dtype}"
+        )
+        embedding_model = SentenceTransformerDenseEmbeddingModel(
+            EmbeddingModelOptions(
+                model_dir=model_dir,
+                requested_device=device,
+                requested_dtype=model_dtype,
+                local_files_only=True,
+            )
+        )
+        typer.echo("埋め込みモデルを読み込みました。")
+        dense_index = DenseIndexBuilder(embedding_model).build(
+            retrieval_chunks,
+            source_sha256=source_sha256,
+            model_manifest=model_manifest,
+            embedding_profile=embedding_profile,
+            batch_size=batch_size,
+            allow_truncation=allow_truncation,
+            strict=strict,
+            resolved_device=resolved_device,
+            progress_callback=_DenseBuildProgressReporter(),
+        )
+        typer.echo(f"インデックス成果物を保存しています: {output_dir.resolve()}")
+        save_dense_index(dense_index, output_dir, overwrite=overwrite)
+        typer.echo("インデックス成果物を保存しました。")
+    except (
+        DenseIndexError,
+        EmbeddingModelPrepareError,
+        RetrievalInputError,
+        ValueError,
+        FileNotFoundError,
+    ) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    typer.echo("Dense index構築を完了しました")
+    typer.echo(f"入力: {chunks.resolve()}")
+    typer.echo(f"チャンク数: {dense_index.summary.chunk_count:,}")
+    typer.echo(f"登録vector数: {dense_index.summary.indexed_vectors:,}")
+    typer.echo(f"デバイス: {dense_index.summary.resolved_device}")
+    typer.echo(f"dtype: {dense_index.summary.resolved_dtype}")
+    typer.echo(f"OOM再試行: {dense_index.summary.oom_retry_count}")
+    typer.echo("出力:")
+    typer.echo("  manifest.json")
+    typer.echo("  index.faiss")
+    typer.echo("  payloads.jsonl")
+    typer.echo("  summary.json")
+    typer.echo("  validation.json")
+    typer.echo("  report.md")
+
+
 @app.command()
 def audit(
     documents: Annotated[
@@ -675,6 +900,153 @@ def search(
         typer.echo("")
 
 
+@app.command("dense-search")
+def dense_search(
+    index_dir: Annotated[
+        Path,
+        typer.Option("--index-dir", help="Dense indexの保存先ディレクトリ。"),
+    ] = Path("artifacts") / "indexes" / "dense",
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="prepare-embedding-modelで保存したモデルディレクトリ。"),
+    ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
+    query: Annotated[
+        str,
+        typer.Option("--query", help="検索クエリ。"),
+    ] = "",
+    top_k: Annotated[
+        int,
+        typer.Option("--top-k", help="取得する検索結果数。"),
+    ] = 10,
+    device: Annotated[
+        str,
+        typer.Option("--device", help="埋め込み実行デバイス。cpu/gpu/autoを指定する。"),
+    ] = "auto",
+    model_dtype: Annotated[
+        str,
+        typer.Option("--model-dtype", help="モデルdtype。auto/float32/float16/bfloat16。"),
+    ] = "auto",
+    preview_chars: Annotated[
+        int,
+        typer.Option("--preview-chars", help="標準出力に表示する本文プレビュー文字数。"),
+    ] = 300,
+    interactive: Annotated[
+        bool,
+        typer.Option("--interactive", help="モデルとindexを保持して複数の検索語を受け付ける。"),
+    ] = False,
+) -> None:
+    """保存済みDense indexを検索する。"""
+    try:
+        if preview_chars < 0:
+            raise ValueError("preview_charsは0以上である必要があります。")
+        if top_k <= 0:
+            raise ValueError("top_kは1以上である必要があります。")
+        typer.echo(f"Dense indexを読み込んでいます: {index_dir.resolve()}")
+        loaded_index = load_dense_index(index_dir)
+        typer.echo(f"Dense indexを読み込みました: {len(loaded_index.payloads):,}件")
+        typer.echo(f"埋め込みモデルを読み込んでいます: device={device} dtype={model_dtype}")
+        embedding_model = SentenceTransformerDenseEmbeddingModel(
+            EmbeddingModelOptions(
+                model_dir=model_dir,
+                requested_device=device,
+                requested_dtype=model_dtype,
+                local_files_only=True,
+            )
+        )
+        typer.echo("埋め込みモデルを読み込みました。")
+        retriever = DenseRetriever(loaded_index, embedding_model)
+        if interactive:
+            _run_dense_search_interactive(
+                retriever,
+                initial_query=query,
+                top_k=top_k,
+                preview_chars=preview_chars,
+            )
+            return
+        search_results = retriever.search(query, top_k=top_k)
+    except (DenseIndexError, SearchInputError, ValueError, FileNotFoundError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    _echo_dense_search_results(
+        query,
+        search_results,
+        timing=retriever.last_timing,
+        preview_chars=preview_chars,
+    )
+
+
+def _run_dense_search_interactive(
+    retriever: DenseRetriever,
+    *,
+    initial_query: str,
+    top_k: int,
+    preview_chars: int,
+) -> None:
+    """ロード済みモデルを保持し、終了指示まで検索を繰り返す。"""
+    typer.echo("対話検索を開始します。空行、:quit、:exitのいずれかで終了します。")
+    if initial_query.strip() != "":
+        _search_and_echo_dense_results(
+            retriever,
+            initial_query,
+            top_k=top_k,
+            preview_chars=preview_chars,
+        )
+    while True:
+        query = typer.prompt("質問", default="", show_default=False)
+        if query.strip().lower() in {"", ":quit", ":exit"}:
+            typer.echo("対話検索を終了しました。")
+            return
+        _search_and_echo_dense_results(
+            retriever,
+            query,
+            top_k=top_k,
+            preview_chars=preview_chars,
+        )
+
+
+def _search_and_echo_dense_results(
+    retriever: DenseRetriever,
+    query: str,
+    *,
+    top_k: int,
+    preview_chars: int,
+) -> None:
+    try:
+        search_results = retriever.search(query, top_k=top_k)
+    except (SearchInputError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        return
+    _echo_dense_search_results(
+        query,
+        search_results,
+        timing=retriever.last_timing,
+        preview_chars=preview_chars,
+    )
+
+
+def _echo_dense_search_results(
+    query: str,
+    search_results: Sequence[SearchResult],
+    *,
+    timing: DenseSearchTiming | None,
+    preview_chars: int,
+) -> None:
+    typer.echo(f"検索語: {query}")
+    typer.echo(f"取得件数: {len(search_results)}")
+    if timing is not None:
+        typer.echo(f"検索時間: {timing.total_seconds:.4f}s")
+    typer.echo("")
+    for result in search_results:
+        typer.echo(f"{result.rank}. dense_score={result.score:.6f}")
+        _echo_display(f"   file: {result.relative_path}")
+        _echo_display(f"   locator: {result.locator}")
+        _echo_display(f"   parser: {result.parser_name}")
+        _echo_display(f"   unit: {result.unit_type}")
+        _echo_display(f"   preview: {_preview_text(result.text, preview_chars)}")
+        typer.echo("")
+
+
 def _echo_display(text: str) -> None:
     """Windows端末でも分解済み日本語で落ちにくい表示に寄せる。"""
     typer.echo(unicodedata.normalize("NFC", text))
@@ -698,8 +1070,24 @@ def evaluate_search(
     ],
     index_dir: Annotated[
         Path,
-        typer.Option("--index-dir", help="BM25インデックスの保存先。"),
+        typer.Option("--index-dir", help="検索インデックスの保存先。"),
     ] = Path("artifacts") / "indexes" / "bm25",
+    retriever: Annotated[
+        str,
+        typer.Option("--retriever", help="評価する検索器。bm25またはdense。"),
+    ] = "bm25",
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="Dense評価で使用する埋め込みモデルディレクトリ。"),
+    ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
+    device: Annotated[
+        str,
+        typer.Option("--device", help="Dense評価の埋め込み実行デバイス。"),
+    ] = "auto",
+    model_dtype: Annotated[
+        str,
+        typer.Option("--model-dtype", help="Dense評価のモデルdtype。"),
+    ] = "auto",
     output_dir: Annotated[
         Path,
         typer.Option("--output-dir", help="検索評価結果の保存先。"),
@@ -736,14 +1124,32 @@ def evaluate_search(
         )
         evaluation_queries = load_search_evaluation_queries(queries)
         query_file_sha256 = calculate_query_file_sha256(queries)
-        loaded_index = load_bm25_index(index_dir)
-        index_source_sha256 = _index_source_sha256(loaded_index.manifest)
-        retriever = Bm25Retriever(
-            loaded_index,
-            candidate_multiplier=candidate_multiplier,
-            rrf_k=rrf_k,
-        )
-        evaluation_result = SearchEvaluationService(retriever).evaluate(
+        normalized_retriever = retriever.lower()
+        search_retriever: Retriever
+        if normalized_retriever == "bm25":
+            loaded_index = load_bm25_index(index_dir)
+            index_source_sha256 = _index_source_sha256(loaded_index.manifest)
+            search_retriever = Bm25Retriever(
+                loaded_index,
+                candidate_multiplier=candidate_multiplier,
+                rrf_k=rrf_k,
+            )
+        elif normalized_retriever == "dense":
+            loaded_dense_index = load_dense_index(index_dir)
+            index_source_sha256 = _dense_index_source_sha256(loaded_dense_index.manifest)
+            embedding_model = SentenceTransformerDenseEmbeddingModel(
+                EmbeddingModelOptions(
+                    model_dir=model_dir,
+                    requested_device=device,
+                    requested_dtype=model_dtype,
+                    local_files_only=True,
+                )
+            )
+            search_retriever = DenseRetriever(loaded_dense_index, embedding_model)
+        else:
+            raise ValueError("--retrieverはbm25またはdenseを指定してください。")
+
+        evaluation_result = SearchEvaluationService(search_retriever).evaluate(
             evaluation_queries,
             top_k=top_k,
             index_source_sha256=index_source_sha256,
@@ -752,13 +1158,16 @@ def evaluate_search(
             rrf_k=rrf_k,
             preview_chars=preview_chars,
             report_results_per_query=report_results_per_query,
+            retriever_name=normalized_retriever,
         )
         save_search_evaluation_result(evaluation_result, output_dir)
     except (
         RetrievalIndexError,
+        DenseIndexError,
         SearchEvaluationInputError,
         SearchInputError,
         ValueError,
+        FileNotFoundError,
     ) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(code=2) from error
@@ -824,6 +1233,66 @@ def _index_source_sha256(manifest: Mapping[str, object]) -> str:
     if not isinstance(value, str):
         raise ValueError("manifest.source_sha256が文字列ではありません。")
     return value
+
+
+def _dense_index_source_sha256(manifest: Mapping[str, object]) -> str:
+    """Dense manifestから入力chunks.jsonlのSHA-256を取得する。"""
+    source = manifest.get("source")
+    if not isinstance(source, Mapping):
+        raise ValueError("manifest.sourceがオブジェクトではありません。")
+    value = source.get("chunks_sha256")
+    if not isinstance(value, str):
+        raise ValueError("manifest.source.chunks_sha256が文字列ではありません。")
+    return value
+
+
+def _load_embedding_model_manifest(model_dir: Path) -> dict[str, object]:
+    """モデル準備時のmanifestを読み、通常処理ではHugging Faceへ問い合わせない。"""
+    manifest_path = model_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"埋め込みモデルmanifestが存在しません: {manifest_path}")
+    value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("埋め込みモデルmanifestはJSONオブジェクトである必要があります。")
+    return value
+
+
+@app.command("compare-retrievers")
+def compare_retrievers(
+    baseline: Annotated[
+        Path,
+        typer.Option("--baseline", help="BM25などbaseline評価結果ディレクトリ。"),
+    ],
+    candidate: Annotated[
+        Path,
+        typer.Option("--candidate", help="Denseなどcandidate評価結果ディレクトリ。"),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="比較結果の保存先ディレクトリ。"),
+    ] = Path("artifacts") / "retriever_comparison",
+) -> None:
+    """2つの検索評価結果をquery単位で比較する。"""
+    try:
+        comparison = compare_retriever_evaluations(
+            baseline_dir=baseline,
+            candidate_dir=candidate,
+        )
+        save_retriever_comparison(comparison, output_dir)
+    except RetrieverComparisonInputError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    summary = comparison.summary
+    typer.echo("検索評価比較を完了しました")
+    typer.echo(f"比較質問数: {summary.compared_queries}")
+    typer.echo(f"Top1一致: {summary.top1_same_count}/{summary.compared_queries}")
+    typer.echo(f"Top5 overlap平均: {summary.mean_top5_overlap_count:.2f}")
+    typer.echo(f"Top5 Jaccard平均: {summary.mean_top5_jaccard:.4f}")
+    typer.echo("出力:")
+    typer.echo("  summary.json")
+    typer.echo("  query_diff.jsonl")
+    typer.echo("  report.md")
 
 
 @app.command()
