@@ -13,6 +13,8 @@ dependencies = [
     "docling==2.113.0",
     "easyocr==1.7.2",
     "faiss-cpu==1.14.3",
+    "httpx==0.28.1",
+    "huggingface-hub==1.23.0",
     "numpy==2.4.6",
     "openpyxl==3.1.5",
     "pillow==12.3.0",
@@ -98,10 +100,11 @@ addopts = [
     "--strict-config",
     "--strict-markers",
     "-m",
-    "not ocr_real and not embedding_real",
+    "not ocr_real and not embedding_real and not llm_real",
 ]
 markers = [
     "embedding_real: ローカル埋め込みモデルを使用する低頻度の実モデルスモークテスト。",
+    "llm_real: ローカルvLLMとGPUを使用する実モデルスモークテスト。",
     "ocr_real: ローカルOCRモデルを使用する低頻度の実モデルスモークテスト。",
 ]
 

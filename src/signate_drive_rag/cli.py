@@ -24,6 +24,7 @@ from signate_drive_rag.chunking import (
     load_chunk_source_documents,
     save_chunking_result,
 )
+from signate_drive_rag.citation import CitationValidator
 from signate_drive_rag.corpus_rebuild import (
     RebuildCorpusError,
     RebuildCorpusOptions,
@@ -72,11 +73,31 @@ from signate_drive_rag.embedding.model_store import (
     prepare_embedding_model as prepare_embedding_model_artifacts,
 )
 from signate_drive_rag.extraction import ExtractionService, save_extraction_result
+from signate_drive_rag.generation import (
+    DEFAULT_LLM_MODEL_NAME,
+    DEFAULT_SERVED_MODEL_NAME,
+    ChatMessage,
+    GenerationClientError,
+    GenerationConfig,
+    LlmModelPrepareError,
+    OpenAiCompatibleGenerationClient,
+    prepare_llm_model,
+)
 from signate_drive_rag.ingestion import discover_files, discover_files_with_ignored
 from signate_drive_rag.ingestion.parser_registry import create_default_parser_registry
 from signate_drive_rag.ocr.device import resolve_ocr_gpu_flag
 from signate_drive_rag.ocr.models import OcrOptions
 from signate_drive_rag.ocr.prepare import OcrModelPrepareError, prepare_easyocr_models
+from signate_drive_rag.rag import (
+    LocalLlmTokenCounter,
+    RagAnswerService,
+    RagContextBuilder,
+    RagContextConfig,
+    RagEvaluationService,
+    RagPromptBuilder,
+    save_rag_answer,
+    save_rag_evaluation,
+)
 from signate_drive_rag.retrieval import (
     SEARCH_CHANNELS,
     Bm25Retriever,
@@ -539,6 +560,107 @@ def prepare_embedding_model(
     typer.echo("  manifest.json")
     typer.echo("  files.jsonl")
     typer.echo("  model/")
+
+
+@app.command("prepare-llm-model")
+def prepare_llm_model_command(
+    model_name: Annotated[
+        str,
+        typer.Option("--model-name", help="Hugging FaceのLLMモデル名。"),
+    ] = DEFAULT_LLM_MODEL_NAME,
+    revision: Annotated[
+        str,
+        typer.Option("--revision", help="取得時だけ使用するrevision。"),
+    ] = "main",
+    served_model_name: Annotated[
+        str,
+        typer.Option("--served-model-name", help="vLLM APIで公開するモデル名。"),
+    ] = DEFAULT_SERVED_MODEL_NAME,
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="LLMモデル成果物の保存先。"),
+    ] = Path("artifacts") / "models" / "llm" / "qwen3-8b-awq",
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="既存成果物を正常完了時に置き換える。"),
+    ] = False,
+) -> None:
+    """OSS LLMモデルをHugging Faceから明示的に準備する。"""
+    try:
+        manifest = prepare_llm_model(
+            model_name=model_name,
+            revision=revision,
+            served_model_name=served_model_name,
+            output_dir=output_dir,
+            overwrite=overwrite,
+        )
+    except (LlmModelPrepareError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    typer.echo("LLMモデル準備を完了しました。")
+    typer.echo(f"モデル: {manifest['model_name']}")
+    typer.echo(f"解決revision: {manifest['resolved_revision']}")
+    typer.echo(f"ファイル数: {manifest['file_count']}")
+    typer.echo(f"合計サイズ: {int(manifest['total_size_bytes']):,} bytes")
+    typer.echo(f"出力先: {output_dir.resolve()}")
+
+
+@app.command("llm-health")
+def llm_health(
+    base_url: Annotated[
+        str,
+        typer.Option("--base-url", help="vLLM OpenAI互換APIのbase URL。"),
+    ] = "http://127.0.0.1:8000/v1",
+    model: Annotated[
+        str,
+        typer.Option("--model", help="確認するserved model名。"),
+    ] = DEFAULT_SERVED_MODEL_NAME,
+    timeout_seconds: Annotated[
+        float,
+        typer.Option("--timeout-seconds", help="HTTP timeout秒。"),
+    ] = 120.0,
+    allow_remote_llm: Annotated[
+        bool,
+        typer.Option("--allow-remote-llm", help="localhost以外のLLM endpointを許可する。"),
+    ] = False,
+    generate_smoke_test: Annotated[
+        bool,
+        typer.Option("--generate-smoke-test", help="小さな生成要求まで確認する。"),
+    ] = False,
+) -> None:
+    """ローカルLLMサーバーと公開モデルを確認する。"""
+    try:
+        client = OpenAiCompatibleGenerationClient(
+            base_url=base_url,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            allow_remote_endpoint=allow_remote_llm,
+        )
+        health = client.health_check()
+        if not health.is_healthy:
+            raise GenerationClientError(health.detail)
+        typer.echo(f"LLMサーバー: 正常 ({base_url})")
+        typer.echo(f"モデル: {model}")
+        if generate_smoke_test:
+            result = client.generate(
+                (
+                    ChatMessage(
+                        role="system",
+                        content="内部思考を出さず、短く日本語で回答してください。",
+                    ),
+                    ChatMessage(
+                        role="user",
+                        content="「動作確認済み」とだけ回答してください。",
+                    ),
+                ),
+                generation_config=GenerationConfig(max_tokens=32),
+            )
+            if "<think>" in result.content.lower():
+                raise GenerationClientError("生成結果に<think>が含まれています。")
+            typer.echo(f"生成スモークテスト: 正常 ({result.elapsed_seconds:.3f}s)")
+    except (GenerationClientError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
 
 
 @app.command("build-dense-index")
@@ -1060,6 +1182,238 @@ def _preview_text(text: str, preview_chars: int) -> str:
     if len(normalized) <= preview_chars:
         return normalized
     return normalized[:preview_chars] + "..."
+
+
+@app.command()
+def answer(
+    query: Annotated[str, typer.Option("--query", help="回答する質問。")],
+    retriever_name: Annotated[
+        str, typer.Option("--retriever", help="使用する検索器。bm25またはdense。")
+    ] = "dense",
+    index_dir: Annotated[
+        Path, typer.Option("--index-dir", help="検索インデックスの保存先。")
+    ] = Path("artifacts") / "indexes" / "dense",
+    embedding_model_dir: Annotated[
+        Path, typer.Option("--embedding-model-dir", help="Dense検索用モデル。")
+    ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
+    embedding_device: Annotated[
+        str, typer.Option("--embedding-device", help="Dense query埋め込みのデバイス。")
+    ] = "cpu",
+    llm_tokenizer_dir: Annotated[
+        Path, typer.Option("--llm-tokenizer-dir", help="ローカルLLM tokenizer。")
+    ] = Path("artifacts") / "models" / "llm" / "qwen3-8b-awq" / "model",
+    llm_base_url: Annotated[
+        str, typer.Option("--llm-base-url", help="vLLM OpenAI互換API。")
+    ] = "http://127.0.0.1:8000/v1",
+    llm_model: Annotated[
+        str, typer.Option("--llm-model", help="vLLMのserved model名。")
+    ] = DEFAULT_SERVED_MODEL_NAME,
+    top_k: Annotated[int, typer.Option("--top-k")] = 10,
+    max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
+    max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
+    context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 768,
+    timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 120.0,
+    allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
+    output: Annotated[Path, typer.Option("--output", help="回答JSONの保存先。")] = Path("artifacts")
+    / "answers"
+    / "answer.json",
+) -> None:
+    """BM25またはDense検索から根拠付き回答を生成する。"""
+    try:
+        service, _ = _create_rag_runtime(
+            retriever_name=retriever_name,
+            index_dir=index_dir,
+            embedding_model_dir=embedding_model_dir,
+            embedding_device=embedding_device,
+            llm_tokenizer_dir=llm_tokenizer_dir,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+            timeout_seconds=timeout_seconds,
+            allow_remote_llm=allow_remote_llm,
+        )
+        rag_answer = service.answer(
+            query,
+            top_k=top_k,
+            context_config=RagContextConfig(
+                max_contexts=max_contexts,
+                max_contexts_per_document=max_contexts_per_document,
+                context_token_budget=context_token_budget,
+            ),
+            generation_config=GenerationConfig(max_tokens=max_tokens),
+        )
+        save_rag_answer(rag_answer, output)
+    except (
+        DenseIndexError,
+        RetrievalIndexError,
+        SearchInputError,
+        GenerationClientError,
+        ValueError,
+        FileNotFoundError,
+    ) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    typer.echo(f"質問: {rag_answer.query}")
+    typer.echo(f"Retriever: {rag_answer.retriever_name}")
+    typer.echo(f"回答: {rag_answer.answer or '(生成失敗)'}")
+    typer.echo("引用:")
+    if rag_answer.citations:
+        for citation in rag_answer.citations:
+            _echo_display(f"  [{citation.source_id}] {citation.relative_path} {citation.locator}")
+    else:
+        typer.echo("  なし")
+    typer.echo(f"検索時間: {rag_answer.timing.retrieval_seconds:.4f}s")
+    typer.echo(f"生成時間: {rag_answer.timing.generation_seconds:.4f}s")
+    typer.echo(f"合計時間: {rag_answer.timing.total_seconds:.4f}s")
+    typer.echo(f"出力: {output.resolve()}")
+
+
+@app.command("evaluate-rag")
+def evaluate_rag(
+    queries: Annotated[Path, typer.Option("--queries", help="質問JSONL。")],
+    retriever_name: Annotated[str, typer.Option("--retriever")] = "dense",
+    index_dir: Annotated[Path, typer.Option("--index-dir")] = Path("artifacts")
+    / "indexes"
+    / "dense",
+    embedding_model_dir: Annotated[Path, typer.Option("--embedding-model-dir")] = Path("artifacts")
+    / "models"
+    / "embeddings"
+    / "bge-m3",
+    embedding_device: Annotated[str, typer.Option("--embedding-device")] = "cpu",
+    llm_tokenizer_dir: Annotated[Path, typer.Option("--llm-tokenizer-dir")] = Path("artifacts")
+    / "models"
+    / "llm"
+    / "qwen3-8b-awq"
+    / "model",
+    llm_base_url: Annotated[str, typer.Option("--llm-base-url")] = ("http://127.0.0.1:8000/v1"),
+    llm_model: Annotated[str, typer.Option("--llm-model")] = DEFAULT_SERVED_MODEL_NAME,
+    output_dir: Annotated[Path, typer.Option("--output-dir")] = Path("artifacts")
+    / "evaluation"
+    / "rag-qwen3",
+    top_k: Annotated[int, typer.Option("--top-k")] = 10,
+    max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
+    max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
+    context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 768,
+    timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 120.0,
+    allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
+    overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
+) -> None:
+    """質問を順番にRAG回答し、目視評価成果物を保存する。"""
+    try:
+        service, client = _create_rag_runtime(
+            retriever_name=retriever_name,
+            index_dir=index_dir,
+            embedding_model_dir=embedding_model_dir,
+            embedding_device=embedding_device,
+            llm_tokenizer_dir=llm_tokenizer_dir,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+            timeout_seconds=timeout_seconds,
+            allow_remote_llm=allow_remote_llm,
+        )
+        health = client.health_check()
+        if not health.is_healthy:
+            raise GenerationClientError(health.detail)
+        evaluation_queries = load_search_evaluation_queries(queries)
+        prompt_builder = RagPromptBuilder()
+        evaluation_result = RagEvaluationService(service).evaluate(
+            evaluation_queries,
+            top_k=top_k,
+            context_config=RagContextConfig(
+                max_contexts=max_contexts,
+                max_contexts_per_document=max_contexts_per_document,
+                context_token_budget=context_token_budget,
+            ),
+            generation_config=GenerationConfig(max_tokens=max_tokens),
+            manifest={
+                "schema_version": 1,
+                "retriever": retriever_name.lower(),
+                "llm_model": llm_model,
+                "llm_base_url": llm_base_url,
+                "query_file_sha256": calculate_query_file_sha256(queries),
+                "prompt_id": "grounded_answer_v1",
+                "prompt_sha256": prompt_builder.prompt_sha256,
+                "parameters": {
+                    "top_k": top_k,
+                    "max_contexts": max_contexts,
+                    "max_contexts_per_document": max_contexts_per_document,
+                    "context_token_budget": context_token_budget,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "seed": 42,
+                },
+            },
+        )
+        save_rag_evaluation(evaluation_result, output_dir, overwrite=overwrite)
+    except (
+        DenseIndexError,
+        RetrievalIndexError,
+        SearchEvaluationInputError,
+        GenerationClientError,
+        ValueError,
+        FileNotFoundError,
+        FileExistsError,
+    ) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    summary = evaluation_result.summary
+    typer.echo(f"質問数: {summary.query_count}")
+    typer.echo(f"生成成功: {summary.generation_success_count}")
+    typer.echo(f"生成失敗: {summary.generation_failed_count}")
+    typer.echo(f"コンテキストなし: {summary.no_context_count}")
+    typer.echo(f"引用あり: {summary.answers_with_citations}")
+    typer.echo(f"架空引用あり: {summary.answers_with_unknown_citations}")
+    typer.echo(f"出力先: {output_dir.resolve()}")
+
+
+def _create_rag_runtime(
+    *,
+    retriever_name: str,
+    index_dir: Path,
+    embedding_model_dir: Path,
+    embedding_device: str,
+    llm_tokenizer_dir: Path,
+    llm_base_url: str,
+    llm_model: str,
+    timeout_seconds: float,
+    allow_remote_llm: bool,
+) -> tuple[RagAnswerService, OpenAiCompatibleGenerationClient]:
+    normalized_retriever = retriever_name.lower()
+    if normalized_retriever == "bm25":
+        retriever: Retriever = Bm25Retriever(load_bm25_index(index_dir))
+    elif normalized_retriever == "dense":
+        embedding_model = SentenceTransformerDenseEmbeddingModel(
+            EmbeddingModelOptions(
+                model_dir=embedding_model_dir,
+                requested_device=embedding_device,
+                requested_dtype="auto",
+                local_files_only=True,
+            )
+        )
+        retriever = DenseRetriever(load_dense_index(index_dir), embedding_model)
+    else:
+        raise ValueError("retrieverはbm25またはdenseを指定してください。")
+    generation_client = OpenAiCompatibleGenerationClient(
+        base_url=llm_base_url,
+        model=llm_model,
+        timeout_seconds=timeout_seconds,
+        api_key=os.getenv("LLM_API_KEY", "EMPTY"),
+        allow_remote_endpoint=allow_remote_llm,
+    )
+    return (
+        RagAnswerService(
+            retriever=retriever,
+            retriever_name=normalized_retriever,
+            context_builder=RagContextBuilder(LocalLlmTokenCounter(llm_tokenizer_dir)),
+            prompt_builder=RagPromptBuilder(),
+            generation_client=generation_client,
+            citation_validator=CitationValidator(),
+            generation_model=llm_model,
+        ),
+        generation_client,
+    )
 
 
 @app.command()
