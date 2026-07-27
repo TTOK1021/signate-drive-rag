@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 
 from signate_drive_rag.rag import RagPromptBuilder
+from signate_drive_rag.rag.prompt_builder import (
+    COMPETITION_PROMPT_ID,
+    COMPETITION_PROMPT_PATH,
+)
 
 
 def test_prompt_builder_separates_untrusted_context_and_keeps_required_rules() -> None:
@@ -24,7 +28,24 @@ def test_prompt_builder_separates_untrusted_context_and_keeps_required_rules() -
     assert "提供された資料からは確認できません" in prompt.system_prompt
     assert "[S1]" in prompt.system_prompt
     assert "内部の思考過程" in prompt.system_prompt
+    assert "質問へ回答してください" in prompt.user_prompt
+    assert prompt.prompt_id == "grounded_answer_v1"
     assert [message.role for message in messages] == ["system", "user"]
+
+
+def test_prompt_builder_supports_short_competition_prompt() -> None:
+    """提出処理では回答値だけを求める短い専用プロンプトを選択できる。"""
+    builder = RagPromptBuilder(
+        COMPETITION_PROMPT_PATH,
+        prompt_id=COMPETITION_PROMPT_ID,
+    )
+
+    prompt = builder.build(query="対象を答えてください", context_text="[S1]\n対象A")
+
+    assert prompt.prompt_id == "competition_answer_v1"
+    assert "名称、数値、日付、項目を省略しない" in prompt.system_prompt
+    assert "説明を求められていない場合は値や名称だけ" in prompt.system_prompt
+    assert "根拠ID、不要な背景説明を出力しない" in prompt.system_prompt
 
 
 def test_prompt_builder_hash_matches_versioned_manifest() -> None:

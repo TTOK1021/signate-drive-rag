@@ -175,6 +175,13 @@ class RagAnswerService:
                     message="回答本文に内部思考タグが含まれています。",
                 )
             )
+        if generation_result.finish_reason == "length":
+            issues.append(
+                RagIssue(
+                    issue_type="answer_truncated",
+                    message="回答が生成token上限に到達したため、末尾が欠けた可能性があります。",
+                )
+            )
         return self._answer_result(
             query=query,
             answer=generation_result.content,

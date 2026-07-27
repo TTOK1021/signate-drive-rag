@@ -95,8 +95,13 @@ from signate_drive_rag.rag import (
     RagContextConfig,
     RagEvaluationService,
     RagPromptBuilder,
+    TokenCounter,
     save_rag_answer,
     save_rag_evaluation,
+)
+from signate_drive_rag.rag.prompt_builder import (
+    COMPETITION_PROMPT_ID,
+    COMPETITION_PROMPT_PATH,
 )
 from signate_drive_rag.retrieval import (
     SEARCH_CHANNELS,
@@ -124,6 +129,16 @@ from signate_drive_rag.search_evaluation import (
     calculate_query_file_sha256,
     load_search_evaluation_queries,
     save_search_evaluation_result,
+)
+from signate_drive_rag.submission import (
+    CompetitionAnswerFormatter,
+    SubmissionInputError,
+    SubmissionItem,
+    SubmissionOutputError,
+    SubmissionService,
+    calculate_questions_sha256,
+    load_competition_questions,
+    save_submission_result,
 )
 
 DEFAULT_DISPLAY_SUFFIXES = (".pdf", ".xlsx", ".docx", ".pptx", ".py", ".ipynb")
@@ -1212,7 +1227,7 @@ def answer(
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
-    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 768,
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 512,
     timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 120.0,
     allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
     output: Annotated[Path, typer.Option("--output", help="回答JSONの保存先。")] = Path("artifacts")
@@ -1294,7 +1309,7 @@ def evaluate_rag(
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
-    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 768,
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 512,
     timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 120.0,
     allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
     overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
@@ -1332,7 +1347,7 @@ def evaluate_rag(
                 "llm_model": llm_model,
                 "llm_base_url": llm_base_url,
                 "query_file_sha256": calculate_query_file_sha256(queries),
-                "prompt_id": "grounded_answer_v1",
+                "prompt_id": prompt_builder.prompt_id,
                 "prompt_sha256": prompt_builder.prompt_sha256,
                 "parameters": {
                     "top_k": top_k,
@@ -1368,6 +1383,177 @@ def evaluate_rag(
     typer.echo(f"出力先: {output_dir.resolve()}")
 
 
+@app.command()
+def submit(
+    questions: Annotated[
+        Path,
+        typer.Option("--questions", help="コンペ質問CSV。"),
+    ],
+    retriever_name: Annotated[
+        str,
+        typer.Option("--retriever", help="使用する検索器。bm25またはdense。"),
+    ] = "dense",
+    index_dir: Annotated[
+        Path,
+        typer.Option("--index-dir", help="検索インデックスの保存先。"),
+    ] = Path("artifacts") / "indexes" / "dense",
+    embedding_model_dir: Annotated[
+        Path,
+        typer.Option("--embedding-model-dir", help="Dense検索用モデル。"),
+    ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
+    embedding_device: Annotated[
+        str,
+        typer.Option("--embedding-device", help="Dense query埋め込みのデバイス。"),
+    ] = "cpu",
+    llm_tokenizer_dir: Annotated[
+        Path,
+        typer.Option("--llm-tokenizer-dir", help="ローカルLLM tokenizer。"),
+    ] = Path("artifacts") / "models" / "llm" / "qwen3-8b-awq" / "model",
+    llm_base_url: Annotated[
+        str,
+        typer.Option("--llm-base-url", help="vLLM OpenAI互換API。"),
+    ] = "http://127.0.0.1:8000/v1",
+    llm_model: Annotated[
+        str,
+        typer.Option("--llm-model", help="vLLMのserved model名。"),
+    ] = DEFAULT_SERVED_MODEL_NAME,
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="ヘッダーなし提出CSV。"),
+    ] = Path("predictions.csv"),
+    zip_output: Annotated[
+        Path,
+        typer.Option("--zip-output", help="提出用zip。"),
+    ] = Path("submission.zip"),
+    run_dir: Annotated[
+        Path,
+        typer.Option("--run-dir", help="回答根拠と実行条件の保存先。"),
+    ] = Path("artifacts") / "runs" / "submission",
+    top_k: Annotated[int, typer.Option("--top-k")] = 10,
+    max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
+    max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
+    context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 256,
+    max_answer_tokens: Annotated[
+        int,
+        typer.Option("--max-answer-tokens", help="評価token数の保守的な安全上限。"),
+    ] = 1000,
+    timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 180.0,
+    allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
+    overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
+) -> None:
+    """質問CSVへ一括回答し、コンペ提出CSVとzipを生成する。"""
+    try:
+        if not 1 <= max_answer_tokens <= 1000:
+            raise ValueError("max_answer_tokensは1以上1000以下である必要があります。")
+        competition_questions = load_competition_questions(questions)
+        prompt_builder = RagPromptBuilder(
+            COMPETITION_PROMPT_PATH,
+            prompt_id=COMPETITION_PROMPT_ID,
+        )
+        token_counter = LocalLlmTokenCounter(llm_tokenizer_dir)
+        service, client = _create_rag_runtime(
+            retriever_name=retriever_name,
+            index_dir=index_dir,
+            embedding_model_dir=embedding_model_dir,
+            embedding_device=embedding_device,
+            llm_tokenizer_dir=llm_tokenizer_dir,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+            timeout_seconds=timeout_seconds,
+            allow_remote_llm=allow_remote_llm,
+            prompt_builder=prompt_builder,
+            token_counter=token_counter,
+        )
+        health = client.health_check()
+        if not health.is_healthy:
+            raise GenerationClientError(health.detail)
+        submission_result = SubmissionService(
+            service,
+            CompetitionAnswerFormatter(
+                max_tokens=max_answer_tokens,
+                token_counter=token_counter,
+            ),
+        ).generate(
+            competition_questions,
+            top_k=top_k,
+            context_config=RagContextConfig(
+                max_contexts=max_contexts,
+                max_contexts_per_document=max_contexts_per_document,
+                context_token_budget=context_token_budget,
+            ),
+            generation_config=GenerationConfig(max_tokens=max_tokens),
+            progress_callback=_echo_submission_progress,
+        )
+        normalized_retriever = retriever_name.lower()
+        save_submission_result(
+            submission_result,
+            output_csv=output,
+            zip_output=zip_output,
+            run_dir=run_dir,
+            overwrite=overwrite,
+            manifest={
+                "schema_version": 1,
+                "questions_sha256": calculate_questions_sha256(questions),
+                "retriever": normalized_retriever,
+                "llm_model": llm_model,
+                "llm_base_url": llm_base_url,
+                "prompt_id": prompt_builder.prompt_id,
+                "prompt_sha256": prompt_builder.prompt_sha256,
+                "answer_token_upper_bound": "llm-tokenizer",
+                "parameters": {
+                    "top_k": top_k,
+                    "max_contexts": max_contexts,
+                    "max_contexts_per_document": max_contexts_per_document,
+                    "context_token_budget": context_token_budget,
+                    "max_tokens": max_tokens,
+                    "max_answer_tokens": max_answer_tokens,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "seed": 42,
+                },
+            },
+        )
+    except (
+        DenseIndexError,
+        RetrievalIndexError,
+        SubmissionInputError,
+        SubmissionOutputError,
+        GenerationClientError,
+        ValueError,
+        FileNotFoundError,
+    ) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    summary = submission_result.summary
+    typer.echo("")
+    typer.echo(f"質問数: {summary.question_count}")
+    typer.echo(f"生成成功: {summary.generation_succeeded_count}")
+    typer.echo(f"生成失敗: {summary.generation_failed_count}")
+    typer.echo(f"フォールバック回答: {summary.fallback_answer_count}")
+    typer.echo(f"上限による切り詰め: {summary.truncated_answer_count}")
+    typer.echo(f"最大回答token上限: {summary.maximum_answer_token_upper_bound:,}")
+    typer.echo(f"処理時間: {summary.elapsed_seconds:.2f}s")
+    typer.echo("")
+    typer.echo(f"提出CSV: {output.resolve()}")
+    typer.echo(f"提出zip: {zip_output.resolve()}")
+    typer.echo(f"監査成果物: {run_dir.resolve()}")
+
+
+def _echo_submission_progress(
+    position: int,
+    total: int,
+    item: SubmissionItem,
+) -> None:
+    """コンペ一括回答の進捗と失敗有無を1質問1行で表示する。"""
+    status = "成功" if item.error_type is None else f"失敗({item.error_type})"
+    typer.echo(
+        f"回答生成: {position:,}/{total:,} index={item.index} "
+        f"{status} answer_token_upper_bound={item.answer_token_upper_bound:,}"
+    )
+
+
 def _create_rag_runtime(
     *,
     retriever_name: str,
@@ -1379,6 +1565,8 @@ def _create_rag_runtime(
     llm_model: str,
     timeout_seconds: float,
     allow_remote_llm: bool,
+    prompt_builder: RagPromptBuilder | None = None,
+    token_counter: TokenCounter | None = None,
 ) -> tuple[RagAnswerService, OpenAiCompatibleGenerationClient]:
     normalized_retriever = retriever_name.lower()
     if normalized_retriever == "bm25":
@@ -1406,8 +1594,10 @@ def _create_rag_runtime(
         RagAnswerService(
             retriever=retriever,
             retriever_name=normalized_retriever,
-            context_builder=RagContextBuilder(LocalLlmTokenCounter(llm_tokenizer_dir)),
-            prompt_builder=RagPromptBuilder(),
+            context_builder=RagContextBuilder(
+                token_counter or LocalLlmTokenCounter(llm_tokenizer_dir)
+            ),
+            prompt_builder=prompt_builder or RagPromptBuilder(),
             generation_client=generation_client,
             citation_validator=CitationValidator(),
             generation_model=llm_model,

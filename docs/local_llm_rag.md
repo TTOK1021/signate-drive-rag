@@ -68,7 +68,7 @@ uv run signate-drive-rag answer \
   --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
   --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
   --context-token-budget 2800 \
-  --max-tokens 768 \
+  --max-tokens 512 \
   --query "質問文" \
   --output ./artifacts/answers/dense.json
 ```
@@ -81,7 +81,7 @@ uv run signate-drive-rag answer \
   --index-dir ./artifacts/indexes/bm25 \
   --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
   --context-token-budget 2800 \
-  --max-tokens 768 \
+  --max-tokens 512 \
   --query "質問文" \
   --output ./artifacts/answers/bm25.json
 ```
@@ -96,7 +96,7 @@ uv run signate-drive-rag evaluate-rag \
   --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
   --queries ./configs/search_queries.jsonl \
   --context-token-budget 2800 \
-  --max-tokens 768 \
+  --max-tokens 512 \
   --output-dir ./artifacts/evaluation/rag-dense-qwen3 \
   --overwrite
 ```

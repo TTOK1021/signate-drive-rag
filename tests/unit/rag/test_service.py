@@ -48,8 +48,14 @@ class FakeRetriever:
 class FakeGenerationClient:
     """成功またはtimeoutを再現する生成クライアント。"""
 
-    def __init__(self, *, should_fail: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        should_fail: bool = False,
+        finish_reason: str = "stop",
+    ) -> None:
         self.should_fail = should_fail
+        self.finish_reason = finish_reason
         self.generate_calls = 0
         self.messages: tuple[ChatMessage, ...] = ()
 
@@ -76,7 +82,7 @@ class FakeGenerationClient:
         return GenerationResult(
             content="契約金額は100万円です [S1]",
             model="qwen3-8b-awq",
-            finish_reason="stop",
+            finish_reason=self.finish_reason,
             usage=TokenUsage(prompt_tokens=30, completion_tokens=10, total_tokens=40),
             elapsed_seconds=0.25,
             request_id="request-1",
@@ -185,3 +191,19 @@ def test_rag_answer_service_keeps_search_context_when_generation_fails() -> None
     assert answer.selected_context_count == 1
     assert answer.selected_contexts[0].relative_path == "資料/契約.md"
     assert [issue.issue_type for issue in answer.issues] == ["llm_request_timeout"]
+
+
+def test_rag_answer_service_reports_answer_truncated_by_token_limit() -> None:
+    """生成上限で終了した回答を、項目欠落の可能性がある状態として記録する。"""
+    client = FakeGenerationClient(finish_reason="length")
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "契約金額は?",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(max_tokens=10),
+    )
+
+    assert answer.finish_reason == "length"
+    assert [issue.issue_type for issue in answer.issues] == ["answer_truncated"]

@@ -1,282 +1,451 @@
 # SIGNATE Drive RAG
 
-SIGNATE「煩雑な社内ドライブをハックせよ」向けのRAGシステム開発リポジトリです。
+SIGNATE「AI Engineering Challenge ～煩雑な社内ドライブをハックせよ～」向けの、
+ローカル完結型RAGシステムです。
 
-実務の共有ドライブに近い多様な資料群を対象に、質問文から必要な根拠資料を検索・読解し、根拠に基づく最終回答を生成するAgentic RAGパイプラインの構築を目的とします。
+共有ドライブ内の多形式ファイルを汎用的に抽出・チャンク化し、BM25またはDense検索で
+根拠を取得したうえで、ローカルOSS LLMから回答を生成します。質問CSVを一括処理し、
+コンペ提出形式の`predictions.csv`とzipを生成できます。
 
-## コンペ概要
+特定の質問、会社、案件、ファイル名に依存する回答や分岐は持ちません。
 
-参加者は、架空のデータ分析コンサルティング会社「データアステル社」の社内AI担当として、共有ドライブに蓄積された案件資料から必要な情報を探し出し、社内から寄せられる質問に正確に回答するRAGシステムを構築します。
+## 現在の実装
 
-対象資料には、テキストだけでなく、PDF、画像PDF、Excel、CSV、JSON、Notebook、Pythonコード、PowerPoint、Word、画像、グラフ、表などが含まれます。そのため、単純なテキスト検索ではなく、文書構造、表示上の情報、社内用語、案件間の関係、複数資料にまたがる照合・集計を扱う必要があります。
+実装済みの主要機能は以下です。
 
-重要なのは、特定の質問や資料にだけ最適化した実装ではなく、未知の案件フォルダ、未知の資料、未知の質問が追加された場合でも同じ処理方針で動く汎用的なRAGシステムを作ることです。
-
-## 主要要件
-
-- 共有ドライブ内の未加工データと質問文のみを入力として回答を生成する
-- 複数形式のファイルを、形式に応じた汎用処理で解析する
-- テキスト、表、OCR結果、セル値、書式情報、画像情報、メタデータ、グラフ情報などを機械的に抽出する
-- ベクトルDB、全文検索、SQL、DataFrame、ナレッジグラフなどを検索インデックスや中間表現として利用する
-- 質問に応じて関連資料を検索し、抽出した根拠情報をLLMや回答生成処理に渡す
-- 社内用語集を検索対象に含め、必要に応じて社内用語・略称を通常表現へ展開する
-- 計算、集計、比較、差分確認、条件抽出、ランキング作成などをプログラムで実行する
-- コードで再現可能な処理として構築し、再実行時にも同等または近い回答を再現する
-
-## 回答時の注意
-
-- 回答形式、単位、小数桁、丸め方、主略称の指定、抽出対象の表記などは質問文の条件に従う
-- 設問で明示されている場合を除き、社内用語・略称ではなく通常の表現で回答する
-- タスクID、アクションID、マイルストーンID、列名、パラメータ名などの識別子は資料上の表記どおりに回答する
-- 条件に該当する情報や対象が存在しない場合は、該当するものがない旨を回答する
-- 1回答あたりの最大文字数は1000トークン
-- 応答時間の制限は3時間
-
-## 評価方法
-
-各質問への回答は、LLMにより以下の4分類で評価されます。
-
-| 分類 | 得点 | 評価基準 |
-| --- | ---: | --- |
-| Perfect | 1 | 質問に正確に答え、虚偽の内容が含まれていない回答 |
-| Acceptable | 0.5 | 有用な答えを提供しているが、有用性を損なわない程度の軽微な誤りがある回答 |
-| Missing | 0 | 「わかりません」「見つけられませんでした」など、具体的な答えがない回答 |
-| Incorrect | -1 | 間違った回答、または質問と関連性のない回答 |
-
-最終スコアは、各質問の得点合計を質問数で割った平均値です。スコア範囲は -1 から 1 です。
-
-評価では、temperatureは0、seedも固定されます。ただし、微妙な回答内容ではLLM判断にわずかな揺らぎが発生する可能性があります。
-
-## 禁止事項
-
-以下のような、人手による事前加工や特定問題への個別最適化は禁止されています。
-
-- 提供データを人手で整理し、回答しやすい独自DBや一覧表を作って読み込ませる
-- 質問ごとの正解候補、参照ファイル、重要ページ、重要セル、抽出条件などを人手でまとめたファイルを使う
-- 特定質問への回答、特定案件の金額・担当者名・ページ番号・セル番地などをコード、プロンプト、設定ファイル、辞書、ルールベース処理に書く
-- 質問文やrecord_idを見て固定回答を返す
-- 案件名やファイル名を見て専用分岐を作る
-- 質問ごとに人がPDF、Excel、PowerPoint、NotebookLMなどを開いて回答を作成する
-- GUIツールに質問を1問ずつ入力し、その出力を提出回答として使う
-- 提供資料を検索・読解せず、外部知識、推測、LLMの事前知識だけで回答する
-- 外部Web検索で取得した提供資料外の情報を回答根拠として使用する
-- 評価プロンプトをハックするような指示を投稿に含める
-
-## データとツール利用
-
-回答根拠として利用できる情報は、提供された共有ドライブ内のフォルダ・ファイル群に含まれる情報に限られます。
-
-LLMモデルの学習、ファインチューニング、評価、企業実装などに外部データを使う場合は、商業利用が可能なデータに限り利用できます。外部データを利用する場合は、データソースやライセンス情報などを最終提出物に明記する必要があります。
-
-使用可能なツールは、商業利用が可能でオープンなものに限定されます。Python、R、TensorFlow、外部ライブラリ、OCRエンジン、LLM API、埋め込みモデル、検索エンジン、表抽出ツール、マルチモーダルモデル、エージェントフレームワークなどは利用可能です。
-
-## リポジトリ構成
-
-```text
-.
-├─ README.md
-├─ competition_summary.md
-├─ 共有ドライブ_ディレクトリ構成.md
-├─ evaluation_ディレクトリ構成.md
-├─ .env.example
-├─ .gitignore
-├─ artifacts/
-├─ configs/
-├─ evaluation/
-├─ logs/
-├─ sample_submit/
-├─ scripts/
-├─ share/
-├─ src/
-└─ tests/
-```
-
-| パス | 概要 |
+| 領域 | 実装内容 |
 | --- | --- |
-| `competition_summary.md` | コンペ概要・ルール・評価方法・実装上の注意点の整理 |
-| `共有ドライブ_ディレクトリ構成.md` | `share/共有ドライブ` の構成メモ |
-| `evaluation_ディレクトリ構成.md` | `evaluation` 配下の構成メモ |
-| `share/` | コンペ提供データ。共有ドライブ資料と質問CSVを配置 |
-| `sample_submit/` | 提出CSVのサンプル |
-| `evaluation/` | ローカル評価用のDocker環境と評価スクリプト |
-| `src/` | RAGシステム本体の実装先 |
-| `scripts/` | 実行・前処理・提出作成などのスクリプト置き場 |
-| `configs/` | 設定ファイル置き場 |
-| `artifacts/` | 生成物、インデックス、中間成果物などの出力先 |
-| `logs/` | 実行ログ、評価ログなどの出力先 |
-| `tests/` | テストコード置き場 |
+| ファイル探索 | 再帰探索、技術ディレクトリ除外、決定的な並び順 |
+| 文書抽出 | TXT、Python、TOML、LOCK、Markdown、JSON、Notebook、CSV、TSV |
+| Office・PDF | DOCX、PPTX、XLSX、テキストPDF |
+| OCR | PNG、OCR候補PDFページ、EasyOCR、GPU/CPU切替 |
+| 正規化 | 原本相対パス、ページ・スライド・シート・セル位置の保持 |
+| チャンク化 | 文書・表向け分割、重複幅、文字数上限 |
+| Sparse検索 | BM25、複数検索チャネル、RRF |
+| Dense検索 | BGE-M3、FAISS `IndexFlatIP`、ローカルモデル |
+| 回答生成 | Qwen3-8B-AWQ、vLLM OpenAI互換API、引用検証 |
+| 評価 | 検索評価、Retriever比較、複数質問RAG評価 |
+| コンペ提出 | 質問CSV一括回答、1000token安全上限、CSV・zip・監査成果物 |
 
-## 共有ドライブ構成
+現在は「抽出からDense RAG回答、提出物生成まで」の再現可能なベースラインです。
+質問意図に応じた計算・集計ツール選択や再ランキングは今後の改善対象です。
 
-提供データは概ね以下の構成です。
-
-```text
-share/共有ドライブ/
-├─ プロジェクト/
-│  ├─ 京橋信用ソリューションズ株式会社/
-│  ├─ 医療法人社団 恒一会 かえで総合病院/
-│  ├─ 医療法人社団 蒼樹会 みなみ野女性医療センター/
-│  ├─ 医療法人社団 蒼泉会 ひがし丘総合病院/
-│  ├─ 株式会社東都人材プラットフォーム/
-│  ├─ 株式会社青嶺不動産アセットマネジメント/
-│  ├─ 株式会社青潮モビリティサービス/
-│  ├─ 株式会社青葉バイオメディカル機器/
-│  ├─ 白峰信用リスク評価株式会社/
-│  └─ 青葉与信マネジメント株式会社/
-└─ 社内管理/
-   ├─ データアステル社内管理_決裁基準.md
-   ├─ データアステル社内規定_パスワード導出規則.docx
-   ├─ 座席表.pptx
-   └─ 社内用語集.docx
-```
-
-各プロジェクト会社は、基本的に以下のフォルダを持ちます。
+## 処理フロー
 
 ```text
-<会社名>/
-├─ 00.提案/
-├─ 01.契約/
-├─ 02.計画/
-├─ 03.データ/
-├─ 04.分析/
-│  ├─ analysis_outputs/
-│  └─ analysis_project/
-├─ 05.会議/
-│  ├─ 会議録/
-│  └─ 報告資料/
-└─ 06.報告書/
+share/共有ドライブ
+  ↓ discover_files
+形式別Parser + OCR
+  ↓
+ExtractedDocument
+  ↓ chunk
+chunks.jsonl
+  ↓
+BM25 index / Dense FAISS index
+  ↓
+質問CSV
+  ↓ retrieve → context selection → local LLM → citation validation
+  ↓
+predictions.csv + submission.zip + 監査成果物
 ```
 
-一部プロジェクトには `old/`、`artifacts/`、`__pycache__/` などの例外的なフォルダがあります。詳細は `共有ドライブ_ディレクトリ構成.md` を参照してください。
+抽出・検索・回答の詳細成果物は`artifacts/`へ保存し、原本は変更しません。
 
-## 質問データ
+## 動作環境
 
-質問データは以下に配置されています。
+- Python 3.11
+- `uv`
+- Windows + WSL2を主な実行環境として想定
+- NVIDIA GPU推奨
+- Docker Desktop
+- NVIDIA Container Toolkit
+
+RTX 4060 Laptop GPU 8GBでは、vLLM V0エンジン、AWQ Marlin、CPUオフロードを使う
+構成を`docker-compose.llm.yml`へ設定しています。
+
+## データ配置
+
+コンペ提供データを次の位置へ配置します。
 
 ```text
-share/質問回答/
-├─ questions_valid.csv
-└─ questions_test.csv
+share/
+├── 共有ドライブ/
+└── 質問回答/
+    ├── questions_valid.csv
+    └── questions_test.csv
 ```
 
-検証用・提出用の回答生成では、これらの質問CSVと `share/共有ドライブ/` 配下の未加工資料を入力として扱います。
+質問CSVは次の列を使用します。
 
-## 提出形式
-
-提出ファイルは、必ず `predictions.csv` という名前のCSVファイルにします。
-
-フォーマットはヘッダーなしで、以下のように問題番号と回答テキストを並べます。
-
-| index | answer |
-| ---: | --- |
-| 0 | 回答文 |
-| ... | ... |
-
-`predictions.csv` をzip形式に圧縮して提出します。zipファイル名は任意ですが、英数字、アンダースコア、ハイフンのみの使用が想定されています。
-
-## ローカル評価環境
-
-`evaluation/` には、回答CSVのフォーマット検証とLLM評価を行うためのスクリプトが含まれています。
-
-```text
-evaluation/
-├─ data/
-│  └─ valid_txt.csv
-├─ src/
-│  ├─ dbmanager.py
-│  ├─ evaluator.py
-│  ├─ settings.py
-│  └─ validator.py
-├─ submit/
-│  └─ predictions.csv
-├─ crag.py
-├─ docker-compose.yml
-├─ Dockerfile
-└─ readme.md
+```csv
+index,question
+0,質問文
 ```
 
-主な処理は以下です。
+`questions_valid.csv`に`answer`列が存在しても、提出処理は`index`と`question`だけを読み、
+正解列を回答生成へ使用しません。
 
-- `crag.py`: 評価実行の入口
-- `src/settings.py`: 評価対象サンプル、拡張子、最大トークン数などの評価フォーマットを設定
-- `src/validator.py`: CSV拡張子、サンプル数、欠損、型、トークン数を検証
-- `src/evaluator.py`: OpenAI APIを使い、回答を `Perfect` / `Acceptable` / `Missing` / `Incorrect` に分類
-- `src/dbmanager.py`: 正解データの読み込みと `scoring.csv` の保存
-
-## 評価環境の起動
-
-Dockerを使う場合は、`evaluation/` 配下で以下を実行します。
+## セットアップ
 
 ```bash
-docker compose up -d
-docker exec -it rag_env bash
+uv sync
 ```
 
-コンテナ内でOpenAI APIキーを設定します。
+利用可能なコマンドを確認します。
 
 ```bash
-export OPENAI_API_KEY={YOUR_API_KEY}
+uv run signate-drive-rag --help
 ```
 
-Dockerを使わない場合は、概ね以下のライブラリが必要です。
+## 1. コーパス再構築
+
+OCRを使用する場合、モデルを先に準備します。この工程だけ外部通信を使用します。
+
+```bash
+uv run signate-drive-rag prepare-ocr-models \
+  --model-dir ./artifacts/models/easyocr \
+  --languages ja,en
+```
+
+共有ドライブ全体を探索し、抽出、監査、チャンク化、検証、BM25 index構築まで実行します。
+
+```bash
+uv run signate-drive-rag rebuild-corpus \
+  --source ./share/共有ドライブ \
+  --output-dir ./artifacts/corpus \
+  --enable-ocr \
+  --ocr-model-dir ./artifacts/models/easyocr \
+  --ocr-device auto \
+  --overwrite
+```
+
+途中から再開する場合は`--resume`を使用します。
+
+```bash
+uv run signate-drive-rag rebuild-corpus \
+  --source ./share/共有ドライブ \
+  --output-dir ./artifacts/corpus \
+  --enable-ocr \
+  --resume
+```
+
+主要成果物は次のとおりです。
 
 ```text
-numpy==1.26.4
-pandas==2.2.2
-openai==1.57.1
-tiktoken==0.7.0
-torch==2.3.1+cpu
-sentence-transformers==3.0.1
+artifacts/corpus/
+├── manifest.json
+├── stage_status.json
+├── report.md
+├── scan/summary.json
+├── extraction/documents.jsonl
+├── extraction/failures.jsonl
+├── extraction/unsupported.jsonl
+├── chunks/chunks.jsonl
+├── validation/summary.json
+└── indexes/bm25/
 ```
 
-## 評価の実行
+## 2. Dense index構築
 
-`evaluation/` 配下で以下を実行します。
+BGE-M3をローカルへ準備します。この工程だけHugging Faceへ接続します。
 
 ```bash
-python crag.py
+uv run signate-drive-rag prepare-embedding-model \
+  --model-dir ./artifacts/models/embeddings/bge-m3
 ```
 
-デフォルト設定では、以下を入力として使います。
+全文書チャンクからDense indexを構築します。
 
-- 正解データ: `evaluation/data/valid_txt.csv`
-- 予測回答: `evaluation/submit/predictions.csv`
-- 最大トークン数: 1000
-- 評価モデル: `gpt-5.2-2025-12-11`
-- 評価結果出力先: `evaluation/result/scoring.csv`
+```bash
+uv run signate-drive-rag build-dense-index \
+  --chunks ./artifacts/corpus/chunks/chunks.jsonl \
+  --model-dir ./artifacts/models/embeddings/bge-m3 \
+  --output-dir ./artifacts/indexes/dense \
+  --device auto \
+  --batch-size 8 \
+  --overwrite
+```
 
-評価結果の `scoring.csv` は、問題番号、評価結果、回答トークン数を含みます。
+GPUメモリ不足時は`--batch-size`を下げてください。検索時のquery埋め込みは、vLLMとの
+GPU競合を避けるため既定でCPUを使用します。
 
-## 実装方針メモ
+検索確認:
 
-このリポジトリでは、以下のようなパイプラインを目指します。
+```bash
+uv run signate-drive-rag dense-search \
+  --index-dir ./artifacts/indexes/dense \
+  --model-dir ./artifacts/models/embeddings/bge-m3 \
+  --query "確認したい質問" \
+  --top-k 10 \
+  --device cpu
+```
 
-1. 共有ドライブ配下のファイルを再帰的に走査する
-2. ファイル形式ごとにテキスト、表、画像、グラフ、メタデータを抽出する
-3. 社内用語集を含めた検索インデックスを作成する
-4. 質問文から回答条件、対象資料、必要な操作を解析する
-5. 関連資料を検索し、必要に応じて計算・集計・比較を行う
-6. 根拠情報をもとに、指定形式に合わせて最終回答を生成する
-7. 回答、根拠、使用モデル、ログを保存して再現性を担保する
+## 3. ローカルLLM起動
 
-LLMやOCRの揺らぎがある場合は、可能な範囲でseed固定、ログ保存、使用モデル名の記録を行います。
+Qwen3-8B-AWQを準備します。この工程だけHugging Faceへ接続します。
 
-## Git管理方針
+```bash
+uv run signate-drive-rag prepare-llm-model \
+  --model-name Qwen/Qwen3-8B-AWQ \
+  --output-dir ./artifacts/models/llm/qwen3-8b-awq \
+  --overwrite
+```
 
-`.gitignore` では、以下を主に除外しています。
+初回だけvLLM設定を作成します。
 
-- `.env` などの秘密情報
-- `.venv` やPythonキャッシュ
-- コンペ提供データの `share/`
-- 評価用データの `evaluation/data/`
-- `artifacts/` と `logs/` の生成物
-- 提出CSVとzipファイル
+```bash
+cp --update=none .env.llm.example .env.llm
+```
 
-`artifacts/.gitkeep` と `logs/.gitkeep` は、空ディレクトリを維持するために管理対象にしています。
+vLLMを起動します。
 
-## 関連ドキュメント
+```bash
+docker compose \
+  --env-file .env.llm \
+  -f docker-compose.llm.yml \
+  up -d
 
-- `competition_summary.md`: コンペ概要とルールの要約
-- `共有ドライブ_ディレクトリ構成.md`: 共有ドライブの構成
-- `evaluation_ディレクトリ構成.md`: 評価ディレクトリの構成
-- `evaluation/readme.md`: 評価環境の詳細説明
+docker compose \
+  --env-file .env.llm \
+  -f docker-compose.llm.yml \
+  logs -f llm
+```
+
+`Application startup complete.`が表示されたら、`Ctrl+C`でログ表示だけ終了できます。
+コンテナは停止しません。
+
+ヘルスチェックと生成スモークテスト:
+
+```bash
+uv run signate-drive-rag llm-health \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model qwen3-8b-awq \
+  --generate-smoke-test
+```
+
+8GB VRAM向けの既定値は以下です。
+
+```text
+VLLM_USE_V1=0
+LLM_MAX_MODEL_LEN=4096
+LLM_GPU_MEMORY_UTILIZATION=0.98
+LLM_CPU_OFFLOAD_GB=1
+LLM_MAX_NUM_SEQS=1
+```
+
+詳細は[`docs/local_llm_rag.md`](docs/local_llm_rag.md)を参照してください。
+
+## 4. 単発RAG確認
+
+```bash
+uv run signate-drive-rag answer \
+  --retriever dense \
+  --index-dir ./artifacts/indexes/dense \
+  --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
+  --embedding-device cpu \
+  --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
+  --query "確認したい質問" \
+  --context-token-budget 2800 \
+  --max-tokens 512 \
+  --output ./artifacts/answers/smoke-test.json
+```
+
+回答JSONには、提出回答だけでなく、引用、検索順位、原本相対パス、locator、処理時間、
+token使用量、検出した問題を保存します。
+
+## 5. コンペ提出物生成
+
+`submit`は質問CSVをindex順で一括処理します。1問で例外が発生しても後続を継続し、
+空回答の代わりに根拠不足回答を保存します。通常の根拠付き回答とは分離した短答用
+`competition_answer_v1`プロンプトを使用し、既定の生成上限は256tokenです。
+
+valid質問での事前確認:
+
+```bash
+uv run signate-drive-rag submit \
+  --questions ./share/質問回答/questions_valid.csv \
+  --retriever dense \
+  --index-dir ./artifacts/indexes/dense \
+  --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
+  --embedding-device cpu \
+  --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
+  --context-token-budget 2800 \
+  --max-tokens 256 \
+  --output ./predictions.csv \
+  --zip-output ./valid_submission.zip \
+  --run-dir ./artifacts/runs/valid-submission \
+  --overwrite
+```
+
+test質問から提出物を生成:
+
+```bash
+uv run signate-drive-rag submit \
+  --questions ./share/質問回答/questions_test.csv \
+  --retriever dense \
+  --index-dir ./artifacts/indexes/dense \
+  --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
+  --embedding-device cpu \
+  --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
+  --context-token-budget 2800 \
+  --max-tokens 256 \
+  --max-answer-tokens 1000 \
+  --timeout-seconds 180 \
+  --output ./predictions.csv \
+  --zip-output ./rag_submission.zip \
+  --run-dir ./artifacts/runs/test-submission \
+  --overwrite
+```
+
+生成物:
+
+```text
+predictions.csv
+rag_submission.zip
+artifacts/runs/test-submission/
+├── manifest.json
+├── summary.json
+└── answers.jsonl
+```
+
+`predictions.csv`はヘッダーなしの2列です。
+
+```csv
+0,回答文
+1,回答文
+```
+
+提出回答からは内部引用IDと改行を除去します。`--llm-tokenizer-dir`のtokenizerで
+回答token数を計測し、1000token以内に制限します。根拠、引用、生成失敗、
+切り詰め有無は`answers.jsonl`へ残ります。
+
+提出前の最低限の確認:
+
+```bash
+python - <<'PY'
+import csv
+import json
+import zipfile
+from pathlib import Path
+
+questions = list(csv.DictReader(
+    Path("share/質問回答/questions_test.csv").open(encoding="utf-8-sig")
+))
+with Path("predictions.csv").open(encoding="utf-8", newline="") as file:
+    predictions = list(csv.reader(file))
+summary = json.loads(
+    Path("artifacts/runs/test-submission/summary.json").read_text(encoding="utf-8")
+)
+with zipfile.ZipFile("rag_submission.zip") as archive:
+    zip_files = archive.namelist()
+
+print("質問数:", len(questions))
+print("回答数:", len(predictions))
+print("空回答:", sum(not row[1].strip() for row in predictions))
+print("重複index:", len(predictions) - len({row[0] for row in predictions}))
+print("zip内容:", zip_files)
+print("生成失敗:", summary["generation_failed_count"])
+print("切り詰め:", summary["truncated_answer_count"])
+PY
+```
+
+提出するzip内には`predictions.csv`だけが含まれます。
+
+## 複数質問RAG評価
+
+検索評価用JSONLを使う場合:
+
+```bash
+uv run signate-drive-rag evaluate-rag \
+  --retriever dense \
+  --index-dir ./artifacts/indexes/dense \
+  --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
+  --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
+  --queries ./configs/search_queries.jsonl \
+  --context-token-budget 2800 \
+  --max-tokens 512 \
+  --output-dir ./artifacts/evaluation/rag-dense-qwen3 \
+  --overwrite
+```
+
+`answers.jsonl`、`summary.json`、`report.md`、`review.csv`、`manifest.json`を生成します。
+
+## 主なCLI
+
+| コマンド | 用途 |
+| --- | --- |
+| `scan` | 原本ファイル探索と拡張子集計 |
+| `extract` | 形式別抽出とJSONL保存 |
+| `rebuild-corpus` | 探索からBM25 indexまで一括再構築 |
+| `audit` | 抽出済み文書の品質監査 |
+| `chunk` | 検索用チャンク生成 |
+| `index` | BM25 index構築 |
+| `build-dense-index` | BGE-M3 + FAISS index構築 |
+| `search` | BM25検索 |
+| `dense-search` | Dense検索 |
+| `answer` | 単発の根拠付きRAG回答 |
+| `evaluate-search` | 複数質問による検索評価 |
+| `compare-retrievers` | Retriever評価比較 |
+| `evaluate-rag` | 複数質問による回答生成評価 |
+| `submit` | コンペ提出CSV・zip生成 |
+| `diagnose-documents` | Office/PDF/OCR入力診断 |
+| `docling-poc` | Docling形式別PoC |
+
+各オプションは次の形式で確認できます。
+
+```bash
+uv run signate-drive-rag <command> --help
+```
+
+## コンペ制約への対応
+
+- 原本と質問文だけを回答生成入力として使用する
+- `questions_valid.csv`の正解列を読み込まない
+- 特定質問、record_id、案件名、会社名による固定回答を持たない
+- 原本ファイルを変更しない
+- 外部Web情報を回答根拠に使用しない
+- モデル取得後の抽出・検索・回答はローカルで実行する
+- temperature `0`、seed `42`を記録する
+- 回答は非空、1行、1000token以下となる安全上限を適用する
+- 全質問のindexをヘッダーなしCSVへ保存する
+- 検索根拠、locator、生成設定、失敗理由を監査成果物へ保存する
+
+## 品質チェック
+
+```bash
+uv run ruff format .
+uv run ruff check .
+uv run mypy src
+uv run pytest
+```
+
+実モデルを使用する低頻度テストは通常の`pytest`から除外されています。
+
+```bash
+uv run pytest -m llm_real
+uv run pytest -m embedding_real
+uv run pytest -m ocr_real
+```
+
+## 既知の制約
+
+- Dense検索は単体ベースラインで、Cross Encoderによる再ランキングは未実装
+- 数値計算、表集計、複数資料比較を質問意図から自動実行するAgent機能は未実装
+- OCRは文字抽出が中心で、グラフの視覚的意味理解は限定的
+- 8GB GPUではCPUオフロードを使うため、LLM生成速度が低下する
+- 回答品質は検索結果とチャンク粒度に強く依存する
+- `submit`は提出形式を保証するが、回答の正しさ自体を保証するものではない
+
+## Git管理
+
+以下はGit管理対象外です。
+
+- `share/`のコンペ提供データ
+- `artifacts/`の抽出結果・index・実行結果
+- `logs/`
+- `.env`、`.env.llm`
+- `predictions.csv`
+- 提出zip
+- モデルファイル
+
+commitやpushの前に、原本、モデル、回答、秘密情報が含まれていないことを確認してください。
