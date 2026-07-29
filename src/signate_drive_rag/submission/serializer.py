@@ -146,6 +146,14 @@ def _submission_item_record(item: SubmissionItem) -> dict[str, Any]:
         "used_fallback": item.used_fallback,
         "error_type": item.error_type,
         "error_message": item.error_message,
+        "evidence_assessment": (
+            None if rag_answer is None else asdict(rag_answer.evidence_assessment)
+        ),
+        "answer_verification": (
+            None
+            if rag_answer is None or rag_answer.answer_verification is None
+            else asdict(rag_answer.answer_verification)
+        ),
         "generation": (
             None
             if rag_answer is None
@@ -174,6 +182,7 @@ def _submission_item_record(item: SubmissionItem) -> dict[str, Any]:
                     "unit_type": context.unit_type,
                     "parser_name": context.parser_name,
                     "retrieval_score": context.retrieval_score,
+                    "channel_ranks": dict(sorted(context.channel_ranks.items())),
                     "text": context.text,
                     "metadata": context.metadata,
                     "token_count": context.token_count,

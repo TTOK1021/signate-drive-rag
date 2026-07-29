@@ -92,6 +92,22 @@ def _summarize(items: tuple[RagEvaluationItem, ...]) -> RagEvaluationSummary:
         insufficient_evidence_answers=sum(
             answer.citation_validation.is_insufficient_evidence for answer in answers
         ),
+        low_confidence_abstention_count=sum(
+            not answer.evidence_assessment.is_sufficient for answer in answers
+        ),
+        answer_verification_attempt_count=sum(
+            answer.answer_verification is not None for answer in answers
+        ),
+        answer_verification_succeeded_count=sum(
+            answer.answer_verification is not None and answer.answer_verification.succeeded
+            for answer in answers
+        ),
+        answer_verification_revised_count=sum(
+            answer.answer_verification is not None
+            and answer.answer_verification.verdict == "revise"
+            and answer.evidence_assessment.is_sufficient
+            for answer in answers
+        ),
         mean_retrieval_seconds=_mean([answer.timing.retrieval_seconds for answer in answers]),
         mean_context_build_seconds=_mean(
             [answer.timing.context_build_seconds for answer in answers]

@@ -86,6 +86,38 @@ uv run signate-drive-rag answer \
   --output ./artifacts/answers/bm25.json
 ```
 
+## Hybrid RAG回答
+
+DenseとBM25は同一の`chunks.jsonl`から構築したindexを指定します。
+質問中の組織名・ファイル名・拡張子は原本パスと照合されます。組織名またはファイル名
+だけが一致する場合はpathチャネルでソフト加点し、組織名とファイル名が同じ原本へ
+一致する場合だけ候補を限定してからRRFで順位を統合します。
+
+```bash
+uv run signate-drive-rag answer \
+  --retriever hybrid \
+  --index-dir ./artifacts/indexes/dense \
+  --bm25-index-dir ./artifacts/corpus_builds/full-corpus-v1/indexes/bm25 \
+  --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
+  --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
+  --context-token-budget 2800 \
+  --max-tokens 512 \
+  --query "質問文" \
+  --output ./artifacts/answers/hybrid.json
+```
+
+回答JSONの`evidence_assessment`には、原本手掛かりの一致状況、`high`・`medium`・
+`low`の信頼度、回答採否を保存します。初回の具体回答は`medium`として追加のLLM検証を
+1回行い、質問が求める対象・属性・関係・範囲と根拠が一致する回答だけを`high`として
+採用します。検証器は回答を`accept`、`revise`、`reject`に分類し、その結果を
+`answer_verification`へ保存します。
+
+明示ソースと根拠が一致しない場合、計算・複数資料比較を決定的に検証できない場合、
+追加検証に失敗した場合、または回答が質問の意味関係を満たさない場合は、誤答を避ける
+ため根拠不足回答へ置き換えます。生成後に却下した本文は`candidate_answer`で監査
+できます。具体回答ではLLM呼び出しが1回増えるため、従来より処理時間とtoken使用量が
+増えます。
+
 ## 30問評価
 
 ```bash

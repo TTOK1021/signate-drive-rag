@@ -71,8 +71,19 @@ def test_submit_command_generates_competition_artifacts(
         assert archive.namelist() == ["predictions.csv"]
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["generation_succeeded_count"] == 2
+    assert summary["low_confidence_abstention_count"] == 0
+    assert summary["answer_verification_attempt_count"] == 2
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["prompt_id"] == "competition_answer_v1"
     assert manifest["prompt_sha256"]
     assert manifest["answer_token_upper_bound"] == "llm-tokenizer"
+    assert manifest["evidence_confidence_policy"] == "source_alignment_and_semantic_verification_v2"
+    assert manifest["answer_verifier_prompt_id"] == "answer_verifier_v1"
+    assert manifest["answer_verifier_prompt_sha256"]
     assert manifest["parameters"]["max_tokens"] == 256
+    answer_record = json.loads(
+        (run_dir / "answers.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert "channel_ranks" in answer_record["selected_contexts"][0]
+    assert answer_record["evidence_assessment"]["is_sufficient"]
+    assert answer_record["answer_verification"]["verdict"] == "accept"

@@ -40,7 +40,15 @@ def test_competition_answer_formatter_replaces_empty_answer() -> None:
     formatted = CompetitionAnswerFormatter().format(" [S1]\n")
 
     assert formatted.used_fallback
-    assert formatted.text == "提供された資料からは確認できません"
+    assert formatted.text == "わかりません。"
+
+
+def test_competition_answer_formatter_normalizes_internal_abstention() -> None:
+    """RAG内部の根拠不足回答を提出用の短い回答へ置き換える。"""
+    formatted = CompetitionAnswerFormatter().format("提供された資料からは確認できません")
+
+    assert formatted.used_fallback
+    assert formatted.text == "わかりません。"
 
 
 def test_competition_answer_formatter_uses_supplied_token_counter() -> None:

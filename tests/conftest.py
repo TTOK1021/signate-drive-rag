@@ -54,8 +54,14 @@ class _GenerationClient:
         self.generate_calls += 1
         if self.should_fail or (self.fail_first and self.generate_calls == 1):
             raise GenerationTimeoutError("timeout")
+        is_verification = "回答検証者" in messages[0].content
         return GenerationResult(
-            content="契約金額は100万円です [S1]",
+            content=(
+                '{"verdict":"accept","answer":"契約金額は100万円です [S1]",'
+                '"reason":"質問と根拠が一致"}'
+                if is_verification
+                else "契約金額は100万円です [S1]"
+            ),
             model="qwen3-8b-awq",
             finish_reason="stop",
             usage=TokenUsage(prompt_tokens=30, completion_tokens=10, total_tokens=40),

@@ -3,9 +3,10 @@
 import re
 from dataclasses import dataclass
 
+from signate_drive_rag.citation import INSUFFICIENT_EVIDENCE_TEXT
 from signate_drive_rag.rag.tokenizer import TokenCounter
 
-FALLBACK_ANSWER = "提供された資料からは確認できません"
+FALLBACK_ANSWER = "わかりません。"
 _CITATION_PATTERN = re.compile(r"\s*\[S\d+\]", flags=re.IGNORECASE)
 _CLOSED_THINK_PATTERN = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
 _OPEN_THINK_PATTERN = re.compile(r"<think>.*\Z", flags=re.IGNORECASE | re.DOTALL)
@@ -39,7 +40,7 @@ class CompetitionAnswerFormatter:
     def format(self, answer: str) -> FormattedCompetitionAnswer:
         """回答を提出CSVで安全な1行テキストへ変換する。"""
         text = _submission_text(answer)
-        used_fallback = text == ""
+        used_fallback = text in {"", INSUFFICIENT_EVIDENCE_TEXT}
         if used_fallback:
             text = FALLBACK_ANSWER
         token_upper_bound = self._count_tokens(text)

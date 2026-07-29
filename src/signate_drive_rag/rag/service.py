@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 
 from signate_drive_rag.citation import CitationValidation, CitationValidator
 from signate_drive_rag.generation import (
@@ -11,12 +12,20 @@ from signate_drive_rag.generation import (
     GenerationConfig,
     TokenUsage,
 )
+from signate_drive_rag.rag.answer_verifier import (
+    AnswerVerificationParseError,
+    RagAnswerVerifier,
+)
 from signate_drive_rag.rag.context_builder import RagContextBuilder
+from signate_drive_rag.rag.evidence_confidence import EvidenceConfidenceEvaluator
 from signate_drive_rag.rag.models import (
     RagAnswer,
+    RagAnswerVerification,
     RagCitation,
+    RagContext,
     RagContextBuildResult,
     RagContextConfig,
+    RagEvidenceAssessment,
     RagIssue,
     RagTiming,
 )
@@ -24,6 +33,16 @@ from signate_drive_rag.rag.prompt_builder import RagPromptBuilder
 from signate_drive_rag.retrieval import Retriever
 
 NO_EVIDENCE_ANSWER = "提供された資料からは確認できません"
+
+
+@dataclass(frozen=True, slots=True)
+class _VerificationOutcome:
+    answer: str
+    assessment: RagEvidenceAssessment
+    verification: RagAnswerVerification
+    usage: TokenUsage
+    elapsed_seconds: float
+    issues: tuple[RagIssue, ...]
 
 
 class RagAnswerService:
@@ -39,6 +58,8 @@ class RagAnswerService:
         generation_client: GenerationClient,
         citation_validator: CitationValidator,
         generation_model: str,
+        evidence_confidence_evaluator: EvidenceConfidenceEvaluator | None = None,
+        answer_verifier: RagAnswerVerifier | None = None,
     ) -> None:
         self._retriever = retriever
         self._retriever_name = retriever_name
@@ -47,6 +68,10 @@ class RagAnswerService:
         self._generation_client = generation_client
         self._citation_validator = citation_validator
         self._generation_model = generation_model
+        self._evidence_confidence_evaluator = (
+            evidence_confidence_evaluator or EvidenceConfidenceEvaluator()
+        )
+        self._answer_verifier = answer_verifier or RagAnswerVerifier()
 
     def answer(
         self,
@@ -109,6 +134,39 @@ class RagAnswerService:
                 prompt_id=prompt.prompt_id,
                 prompt_sha256=prompt.prompt_sha256,
                 issues=tuple(issues),
+                evidence_assessment=_no_context_assessment(),
+                answer_verification=None,
+            )
+
+        evidence_assessment = self._evidence_confidence_evaluator.assess_before_generation(
+            query,
+            context_result.contexts,
+        )
+        if not evidence_assessment.is_sufficient:
+            validation = self._citation_validator.validate(
+                NO_EVIDENCE_ANSWER,
+                available_source_ids=(),
+            )
+            return self._answer_result(
+                query=query,
+                answer=NO_EVIDENCE_ANSWER,
+                context_result=context_result,
+                validation=validation,
+                retrieval_seconds=retrieval_seconds,
+                context_build_seconds=context_build_seconds,
+                generation_seconds=0.0,
+                started_at=started_at,
+                generation_succeeded=True,
+                prompt_id=prompt.prompt_id,
+                prompt_sha256=prompt.prompt_sha256,
+                issues=(
+                    RagIssue(
+                        issue_type=_confidence_issue_type(evidence_assessment),
+                        message=evidence_assessment.reason,
+                    ),
+                ),
+                evidence_assessment=evidence_assessment,
+                answer_verification=None,
             )
 
         health = self._generation_client.health_check()
@@ -131,6 +189,8 @@ class RagAnswerService:
                 prompt_id=prompt.prompt_id,
                 prompt_sha256=prompt.prompt_sha256,
                 issues=(RagIssue(issue_type=issue_type, message=health.detail),),
+                evidence_assessment=evidence_assessment,
+                answer_verification=None,
             )
 
         generation_started_at = time.perf_counter()
@@ -158,16 +218,54 @@ class RagAnswerService:
                         message=str(error),
                     ),
                 ),
+                evidence_assessment=evidence_assessment,
+                answer_verification=None,
             )
 
-        validation = self._citation_validator.validate(
+        generated_evidence_assessment = self._evidence_confidence_evaluator.assess_generated_answer(
             generation_result.content,
-            available_source_ids={context.source_id for context in context_result.contexts},
+            context_result.contexts,
+            previous=evidence_assessment,
         )
+        accepted_answer = generation_result.content
+        answer_verification = None
+        total_usage = generation_result.usage
+        total_generation_seconds = generation_result.elapsed_seconds
+        verification_issues: tuple[RagIssue, ...] = ()
+        if generated_evidence_assessment.confidence_level == "medium":
+            verification_outcome = self._verify_medium_answer(
+                query=query,
+                context_text=context_result.context_text,
+                contexts=context_result.contexts,
+                candidate_answer=generation_result.content,
+                previous_assessment=generated_evidence_assessment,
+                generation_config=generation_config,
+            )
+            accepted_answer = verification_outcome.answer
+            generated_evidence_assessment = verification_outcome.assessment
+            answer_verification = verification_outcome.verification
+            total_usage = _sum_usage(total_usage, verification_outcome.usage)
+            total_generation_seconds += verification_outcome.elapsed_seconds
+            verification_issues = verification_outcome.issues
+        elif generated_evidence_assessment.confidence_level == "low":
+            accepted_answer = NO_EVIDENCE_ANSWER
+
+        if generated_evidence_assessment.is_sufficient:
+            validation = self._citation_validator.validate(
+                accepted_answer,
+                available_source_ids={context.source_id for context in context_result.contexts},
+            )
+        else:
+            accepted_answer = NO_EVIDENCE_ANSWER
+            validation = self._citation_validator.validate(
+                accepted_answer,
+                available_source_ids=(),
+            )
         issues = [
             RagIssue(issue_type=issue, message="回答の引用検証で問題を検出しました。")
             for issue in validation.issues
         ]
+        issues.extend(verification_issues)
         if "<think>" in generation_result.content.lower():
             issues.append(
                 RagIssue(
@@ -184,21 +282,142 @@ class RagAnswerService:
             )
         return self._answer_result(
             query=query,
-            answer=generation_result.content,
+            answer=accepted_answer,
             context_result=context_result,
             validation=validation,
             retrieval_seconds=retrieval_seconds,
             context_build_seconds=context_build_seconds,
-            generation_seconds=generation_result.elapsed_seconds,
+            generation_seconds=total_generation_seconds,
             started_at=started_at,
             generation_succeeded=True,
             prompt_id=prompt.prompt_id,
             prompt_sha256=prompt.prompt_sha256,
-            usage=generation_result.usage,
+            usage=total_usage,
             issues=tuple(issues),
             generation_model=generation_result.model or self._generation_model,
             finish_reason=generation_result.finish_reason,
             request_id=generation_result.request_id,
+            evidence_assessment=generated_evidence_assessment,
+            answer_verification=answer_verification,
+        )
+
+    def _verify_medium_answer(
+        self,
+        *,
+        query: str,
+        context_text: str,
+        contexts: tuple[RagContext, ...],
+        candidate_answer: str,
+        previous_assessment: RagEvidenceAssessment,
+        generation_config: GenerationConfig,
+    ) -> _VerificationOutcome:
+        """中信頼候補だけを追加検証し、失敗時は安全側へ棄権する。"""
+        verification_started_at = time.perf_counter()
+        verification_config = GenerationConfig(
+            temperature=generation_config.temperature,
+            top_p=generation_config.top_p,
+            max_tokens=min(generation_config.max_tokens, 512),
+            seed=generation_config.seed,
+        )
+        try:
+            generation_result = self._generation_client.generate(
+                self._answer_verifier.messages(
+                    query=query,
+                    context_text=context_text,
+                    candidate_answer=candidate_answer,
+                ),
+                generation_config=verification_config,
+            )
+        except GenerationClientError as error:
+            reason = f"回答の追加検証に失敗しました: {error}"
+            assessment = self._evidence_confidence_evaluator.assess_verification_failure(
+                previous_assessment,
+                reason=reason,
+            )
+            return _VerificationOutcome(
+                answer=NO_EVIDENCE_ANSWER,
+                assessment=assessment,
+                verification=_failed_verification(
+                    reason=reason,
+                    elapsed_seconds=time.perf_counter() - verification_started_at,
+                ),
+                usage=TokenUsage(0, 0, 0),
+                elapsed_seconds=time.perf_counter() - verification_started_at,
+                issues=(
+                    RagIssue(
+                        issue_type="answer_verification_failed",
+                        message=reason,
+                    ),
+                ),
+            )
+
+        try:
+            parsed = self._answer_verifier.parse(generation_result.content)
+        except AnswerVerificationParseError as error:
+            reason = str(error)
+            assessment = self._evidence_confidence_evaluator.assess_verification_failure(
+                previous_assessment,
+                reason=reason,
+            )
+            return _VerificationOutcome(
+                answer=NO_EVIDENCE_ANSWER,
+                assessment=assessment,
+                verification=RagAnswerVerification(
+                    succeeded=False,
+                    verdict=None,
+                    answer=None,
+                    reason=reason,
+                    model=generation_result.model or self._generation_model,
+                    finish_reason=generation_result.finish_reason,
+                    request_id=generation_result.request_id,
+                    usage=generation_result.usage,
+                    elapsed_seconds=generation_result.elapsed_seconds,
+                ),
+                usage=generation_result.usage,
+                elapsed_seconds=generation_result.elapsed_seconds,
+                issues=(
+                    RagIssue(
+                        issue_type="answer_verification_invalid",
+                        message=reason,
+                    ),
+                ),
+            )
+
+        assessment = self._evidence_confidence_evaluator.assess_verified_answer(
+            verdict=parsed.verdict,
+            answer=parsed.answer,
+            reason=parsed.reason,
+            contexts=contexts,
+            previous=previous_assessment,
+        )
+        accepted_answer = parsed.answer if assessment.is_sufficient else NO_EVIDENCE_ANSWER
+        issue_type = (
+            "answer_revised_by_verifier"
+            if parsed.verdict == "revise" and assessment.is_sufficient
+            else "answer_verification_rejected"
+        )
+        issues = (
+            ()
+            if parsed.verdict == "accept" and assessment.is_sufficient
+            else (RagIssue(issue_type=issue_type, message=assessment.reason),)
+        )
+        return _VerificationOutcome(
+            answer=accepted_answer,
+            assessment=assessment,
+            verification=RagAnswerVerification(
+                succeeded=True,
+                verdict=parsed.verdict,
+                answer=parsed.answer or None,
+                reason=parsed.reason,
+                model=generation_result.model or self._generation_model,
+                finish_reason=generation_result.finish_reason,
+                request_id=generation_result.request_id,
+                usage=generation_result.usage,
+                elapsed_seconds=generation_result.elapsed_seconds,
+            ),
+            usage=generation_result.usage,
+            elapsed_seconds=generation_result.elapsed_seconds,
+            issues=issues,
         )
 
     def _answer_result(
@@ -220,6 +439,8 @@ class RagAnswerService:
         generation_model: str = "",
         finish_reason: str | None = None,
         request_id: str | None = None,
+        evidence_assessment: RagEvidenceAssessment,
+        answer_verification: RagAnswerVerification | None,
     ) -> RagAnswer:
         context_by_id = {context.source_id: context for context in context_result.contexts}
         citations = tuple(
@@ -254,6 +475,8 @@ class RagAnswerService:
             ),
             usage=usage or TokenUsage(0, 0, 0),
             issues=issues,
+            evidence_assessment=evidence_assessment,
+            answer_verification=answer_verification,
             selected_contexts=context_result.contexts,
             context_summary=context_result.summary,
             generation_succeeded=generation_succeeded,
@@ -281,3 +504,47 @@ def _generation_issue_type(error: GenerationClientError) -> str:
     if "empty" in name:
         return "llm_empty_response"
     return "llm_request_failed"
+
+
+def _no_context_assessment() -> RagEvidenceAssessment:
+    return RagEvidenceAssessment(
+        is_sufficient=False,
+        confidence_level="low",
+        stage="source_alignment",
+        reason="LLMへ渡せる検索根拠がありません。",
+        required_hints=(),
+        matched_hints=(),
+        candidate_answer=None,
+    )
+
+
+def _confidence_issue_type(assessment: RagEvidenceAssessment) -> str:
+    if assessment.stage == "reasoning_requirement":
+        return "unverified_reasoning"
+    return "low_source_confidence"
+
+
+def _sum_usage(first: TokenUsage, second: TokenUsage) -> TokenUsage:
+    return TokenUsage(
+        prompt_tokens=first.prompt_tokens + second.prompt_tokens,
+        completion_tokens=first.completion_tokens + second.completion_tokens,
+        total_tokens=first.total_tokens + second.total_tokens,
+    )
+
+
+def _failed_verification(
+    *,
+    reason: str,
+    elapsed_seconds: float,
+) -> RagAnswerVerification:
+    return RagAnswerVerification(
+        succeeded=False,
+        verdict=None,
+        answer=None,
+        reason=reason,
+        model="",
+        finish_reason=None,
+        request_id=None,
+        usage=TokenUsage(0, 0, 0),
+        elapsed_seconds=elapsed_seconds,
+    )

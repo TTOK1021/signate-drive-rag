@@ -53,9 +53,17 @@ class FakeGenerationClient:
         *,
         should_fail: bool = False,
         finish_reason: str = "stop",
+        content: str = "契約金額は100万円です [S1]",
+        verification_content: str = (
+            '{"verdict":"accept","answer":"契約金額は100万円です [S1]","reason":"質問と根拠が一致"}'
+        ),
+        fail_verification: bool = False,
     ) -> None:
         self.should_fail = should_fail
         self.finish_reason = finish_reason
+        self.content = content
+        self.verification_content = verification_content
+        self.fail_verification = fail_verification
         self.generate_calls = 0
         self.messages: tuple[ChatMessage, ...] = ()
 
@@ -79,8 +87,11 @@ class FakeGenerationClient:
         self.messages = messages
         if self.should_fail:
             raise GenerationTimeoutError("timeout")
+        is_verification = "回答検証者" in messages[0].content
+        if is_verification and self.fail_verification:
+            raise GenerationTimeoutError("verification timeout")
         return GenerationResult(
-            content="契約金額は100万円です [S1]",
+            content=self.verification_content if is_verification else self.content,
             model="qwen3-8b-awq",
             finish_reason=self.finish_reason,
             usage=TokenUsage(prompt_tokens=30, completion_tokens=10, total_tokens=40),
@@ -147,9 +158,12 @@ def test_rag_answer_service_returns_grounded_answer(
     assert answer.answer.endswith("[S1]")
     assert answer.citations[0].relative_path == "資料/契約.md"
     assert answer.citations[0].locator == "line:1-2"
-    assert answer.usage.total_tokens == 40
+    assert answer.usage.total_tokens == 80
     assert answer.timing.total_seconds >= 0
-    assert client.generate_calls == 1
+    assert client.generate_calls == 2
+    assert answer.evidence_assessment.confidence_level == "high"
+    assert answer.answer_verification is not None
+    assert answer.answer_verification.verdict == "accept"
     assert [message.role for message in client.messages] == ["system", "user"]
     assert "path" not in record
     assert "C:\\" not in output_path.read_text(encoding="utf-8")
@@ -190,6 +204,7 @@ def test_rag_answer_service_keeps_search_context_when_generation_fails() -> None
     assert answer.answer == ""
     assert answer.selected_context_count == 1
     assert answer.selected_contexts[0].relative_path == "資料/契約.md"
+    assert answer.selected_contexts[0].channel_ranks == {"content_word": 1}
     assert [issue.issue_type for issue in answer.issues] == ["llm_request_timeout"]
 
 
@@ -207,3 +222,124 @@ def test_rag_answer_service_reports_answer_truncated_by_token_limit() -> None:
 
     assert answer.finish_reason == "length"
     assert [issue.issue_type for issue in answer.issues] == ["answer_truncated"]
+
+
+def test_rag_answer_service_abstains_when_explicit_source_does_not_match() -> None:
+    """明示された日本語組織名と根拠パスが不一致ならLLMを呼ばない。"""
+    client = FakeGenerationClient()
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "対象組織の契約書にある金額は?",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "提供された資料からは確認できません"
+    assert client.generate_calls == 0
+    assert not answer.evidence_assessment.is_sufficient
+    assert answer.evidence_assessment.stage == "source_alignment"
+    assert [issue.issue_type for issue in answer.issues] == ["low_source_confidence"]
+
+
+def test_rag_answer_service_abstains_from_unverified_computation() -> None:
+    """決定的な計算器がない段階では推測値を生成しない。"""
+    client = FakeGenerationClient()
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "契約金額の平均を計算してください",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "提供された資料からは確認できません"
+    assert client.generate_calls == 0
+    assert answer.evidence_assessment.stage == "reasoning_requirement"
+    assert [issue.issue_type for issue in answer.issues] == ["unverified_reasoning"]
+
+
+def test_rag_answer_service_rejects_answer_not_supported_by_context() -> None:
+    """選択根拠に現れない生成回答を棄権へ置き換え、候補を監査用に残す。"""
+    candidate = "担当者は別の人物です [S1]"
+    client = FakeGenerationClient(
+        content=candidate,
+        verification_content=('{"verdict":"reject","answer":"","reason":"根拠に担当者がない"}'),
+    )
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "担当者は誰ですか?",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "提供された資料からは確認できません"
+    assert client.generate_calls == 2
+    assert answer.evidence_assessment.candidate_answer == candidate
+    assert answer.evidence_assessment.confidence_level == "low"
+    assert [issue.issue_type for issue in answer.issues] == ["answer_verification_rejected"]
+
+
+def test_rag_answer_service_uses_revised_medium_confidence_answer() -> None:
+    """検証器が根拠から修正した短答を最終回答として採用する。"""
+    client = FakeGenerationClient(
+        content="契約金額は200万円です [S1]",
+        verification_content=(
+            '{"verdict":"revise","answer":"契約金額は100万円です [S1]",'
+            '"reason":"候補の金額が異なる"}'
+        ),
+    )
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "契約金額は?",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "契約金額は100万円です [S1]"
+    assert answer.evidence_assessment.confidence_level == "high"
+    assert answer.answer_verification is not None
+    assert answer.answer_verification.verdict == "revise"
+    assert [issue.issue_type for issue in answer.issues] == ["answer_revised_by_verifier"]
+
+
+def test_rag_answer_service_abstains_when_verification_output_is_invalid() -> None:
+    """検証JSONを解析できない場合は中信頼候補をそのまま採用しない。"""
+    client = FakeGenerationClient(verification_content="invalid")
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "契約金額は?",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "提供された資料からは確認できません"
+    assert answer.answer_verification is not None
+    assert not answer.answer_verification.succeeded
+    assert [issue.issue_type for issue in answer.issues] == ["answer_verification_invalid"]
+
+
+def test_rag_answer_service_abstains_when_verification_request_fails() -> None:
+    """追加検証への接続失敗時は候補回答を採用せず、監査情報を残す。"""
+    client = FakeGenerationClient(fail_verification=True)
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "契約金額は?",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "提供された資料からは確認できません"
+    assert answer.answer_verification is not None
+    assert not answer.answer_verification.succeeded
+    assert [issue.issue_type for issue in answer.issues] == ["answer_verification_failed"]

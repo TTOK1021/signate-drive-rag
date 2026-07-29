@@ -36,6 +36,9 @@ class SubmissionSummary:
     generation_succeeded_count: int
     generation_failed_count: int
     fallback_answer_count: int
+    low_confidence_abstention_count: int
+    answer_verification_attempt_count: int
+    answer_verification_revised_count: int
     truncated_answer_count: int
     answers_with_citations: int
     maximum_answer_token_upper_bound: int

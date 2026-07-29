@@ -54,9 +54,13 @@ def test_rag_evaluation_continues_after_generation_failure_and_writes_outputs(
     assert [item.query_id for item in result.items] == ["q1", "q2"]
     assert result.summary.generation_failed_count == 1
     assert result.summary.generation_success_count == 1
-    assert result.summary.total_tokens == 40
+    assert result.summary.total_tokens == 80
     assert result.summary.answers_with_citations == 1
     assert result.summary.answers_without_citations == 1
+    assert result.summary.low_confidence_abstention_count == 0
+    assert result.summary.answer_verification_attempt_count == 1
+    assert result.summary.answer_verification_succeeded_count == 1
+    assert result.summary.answer_verification_revised_count == 0
     for name in ("manifest.json", "summary.json", "answers.jsonl", "review.csv", "report.md"):
         assert (output_dir / name).is_file()
     answer_records = [
@@ -72,6 +76,8 @@ def test_rag_evaluation_continues_after_generation_failure_and_writes_outputs(
     assert "## Retriever" in report
     assert "資料/契約.md" in report
     assert "line:1-2" in report
+    assert "信頼度判定による棄権" in report
+    assert "中信頼回答の追加検証" in report
     assert not (tmp_path / "evaluation.tmp").exists()
 
 

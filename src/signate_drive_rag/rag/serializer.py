@@ -88,6 +88,10 @@ def _answer_record(answer: RagAnswer) -> dict[str, Any]:
             "seconds": answer.timing.generation_seconds,
         },
         "token_usage": asdict(answer.usage),
+        "evidence_assessment": asdict(answer.evidence_assessment),
+        "answer_verification": (
+            None if answer.answer_verification is None else asdict(answer.answer_verification)
+        ),
         "issues": [asdict(issue) for issue in answer.issues],
     }
 
@@ -102,6 +106,7 @@ def _context_record(context: RagContext) -> dict[str, Any]:
         "unit_type": context.unit_type,
         "parser_name": context.parser_name,
         "retrieval_score": context.retrieval_score,
+        "channel_ranks": dict(sorted(context.channel_ranks.items())),
         "text": context.text,
         "metadata": context.metadata,
         "token_count": context.token_count,
@@ -177,6 +182,10 @@ def _report_markdown(result: RagEvaluationResult) -> str:
         f"- 成功: {summary.generation_success_count}",
         f"- 失敗: {summary.generation_failed_count}",
         f"- コンテキストなし: {summary.no_context_count}",
+        f"- 信頼度判定による棄権: {summary.low_confidence_abstention_count}",
+        f"- 中信頼回答の追加検証: {summary.answer_verification_attempt_count}",
+        f"- 追加検証成功: {summary.answer_verification_succeeded_count}",
+        f"- 追加検証による修正: {summary.answer_verification_revised_count}",
         "",
         "## 引用検証",
         "",

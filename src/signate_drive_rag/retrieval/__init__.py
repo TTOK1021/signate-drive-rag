@@ -5,6 +5,7 @@ from signate_drive_rag.retrieval.bm25_retriever import (
     Retriever,
     SearchInputError,
 )
+from signate_drive_rag.retrieval.hybrid_retriever import HybridRetriever
 from signate_drive_rag.retrieval.index_builder import build_bm25_index
 from signate_drive_rag.retrieval.index_store import (
     RetrievalIndexError,
@@ -29,6 +30,7 @@ __all__ = [
     "SEARCH_CHANNELS",
     "Bm25Retriever",
     "BuiltBm25Index",
+    "HybridRetriever",
     "LexicalRecord",
     "LoadedBm25Index",
     "RetrievalIndexError",

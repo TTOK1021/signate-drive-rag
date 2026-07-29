@@ -99,6 +99,11 @@ from signate_drive_rag.rag import (
     save_rag_answer,
     save_rag_evaluation,
 )
+from signate_drive_rag.rag.answer_verifier import (
+    ANSWER_VERIFIER_PROMPT_ID,
+    RagAnswerVerifier,
+)
+from signate_drive_rag.rag.evidence_confidence import EVIDENCE_CONFIDENCE_POLICY_ID
 from signate_drive_rag.rag.prompt_builder import (
     COMPETITION_PROMPT_ID,
     COMPETITION_PROMPT_PATH,
@@ -106,6 +111,7 @@ from signate_drive_rag.rag.prompt_builder import (
 from signate_drive_rag.retrieval import (
     SEARCH_CHANNELS,
     Bm25Retriever,
+    HybridRetriever,
     RetrievalIndexError,
     RetrievalInputError,
     Retriever,
@@ -1113,6 +1119,85 @@ def dense_search(
     )
 
 
+@app.command("hybrid-search")
+def hybrid_search(
+    dense_index_dir: Annotated[
+        Path,
+        typer.Option("--dense-index-dir", help="Dense indexの保存先。"),
+    ] = Path("artifacts") / "indexes" / "dense",
+    bm25_index_dir: Annotated[
+        Path,
+        typer.Option("--bm25-index-dir", help="BM25 indexの保存先。"),
+    ] = Path("artifacts") / "indexes" / "bm25",
+    model_dir: Annotated[
+        Path,
+        typer.Option("--model-dir", help="ローカル埋め込みモデル。"),
+    ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
+    query: Annotated[str, typer.Option("--query", help="検索クエリ。")] = "",
+    top_k: Annotated[int, typer.Option("--top-k")] = 10,
+    candidate_multiplier: Annotated[int, typer.Option("--candidate-multiplier")] = 5,
+    rrf_k: Annotated[int, typer.Option("--rrf-k")] = 60,
+    device: Annotated[str, typer.Option("--device")] = "auto",
+    model_dtype: Annotated[str, typer.Option("--model-dtype")] = "auto",
+    preview_chars: Annotated[int, typer.Option("--preview-chars")] = 300,
+    output: Annotated[Path | None, typer.Option("--output")] = None,
+) -> None:
+    """同一コーパスのDense・BM25・明示ファイル名一致を統合して検索する。"""
+    try:
+        if preview_chars < 0:
+            raise ValueError("preview_charsは0以上である必要があります。")
+        loaded_dense_index = load_dense_index(dense_index_dir)
+        loaded_bm25_index = load_bm25_index(bm25_index_dir)
+        _hybrid_index_source_sha256(
+            loaded_dense_index.manifest,
+            loaded_bm25_index.manifest,
+        )
+        embedding_model = SentenceTransformerDenseEmbeddingModel(
+            EmbeddingModelOptions(
+                model_dir=model_dir,
+                requested_device=device,
+                requested_dtype=model_dtype,
+                local_files_only=True,
+            )
+        )
+        retriever = HybridRetriever(
+            DenseRetriever(loaded_dense_index, embedding_model),
+            Bm25Retriever(
+                loaded_bm25_index,
+                candidate_multiplier=candidate_multiplier,
+                rrf_k=rrf_k,
+            ),
+            candidate_multiplier=candidate_multiplier,
+            rrf_k=rrf_k,
+        )
+        search_results = retriever.search(query, top_k=top_k)
+        if output is not None:
+            save_search_results(output, query=query, top_k=top_k, results=search_results)
+    except (
+        DenseIndexError,
+        RetrievalIndexError,
+        SearchInputError,
+        ValueError,
+        FileNotFoundError,
+    ) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    typer.echo(f"検索語: {query}")
+    typer.echo(f"取得件数: {len(search_results)}")
+    typer.echo("")
+    for result in search_results:
+        channels = ", ".join(
+            f"{channel_name}={rank}" for channel_name, rank in result.channel_ranks.items()
+        )
+        typer.echo(f"{result.rank}. score={result.score:.6f}")
+        _echo_display(f"   file: {result.relative_path}")
+        _echo_display(f"   locator: {result.locator}")
+        _echo_display(f"   channels: {channels}")
+        _echo_display(f"   preview: {_preview_text(result.text, preview_chars)}")
+        typer.echo("")
+
+
 def _run_dense_search_interactive(
     retriever: DenseRetriever,
     *,
@@ -1203,11 +1288,15 @@ def _preview_text(text: str, preview_chars: int) -> str:
 def answer(
     query: Annotated[str, typer.Option("--query", help="回答する質問。")],
     retriever_name: Annotated[
-        str, typer.Option("--retriever", help="使用する検索器。bm25またはdense。")
+        str, typer.Option("--retriever", help="使用する検索器。bm25/dense/hybrid。")
     ] = "dense",
     index_dir: Annotated[
         Path, typer.Option("--index-dir", help="検索インデックスの保存先。")
     ] = Path("artifacts") / "indexes" / "dense",
+    bm25_index_dir: Annotated[
+        Path,
+        typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
+    ] = Path("artifacts") / "indexes" / "bm25",
     embedding_model_dir: Annotated[
         Path, typer.Option("--embedding-model-dir", help="Dense検索用モデル。")
     ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
@@ -1224,6 +1313,11 @@ def answer(
         str, typer.Option("--llm-model", help="vLLMのserved model名。")
     ] = DEFAULT_SERVED_MODEL_NAME,
     top_k: Annotated[int, typer.Option("--top-k")] = 10,
+    hybrid_candidate_multiplier: Annotated[
+        int,
+        typer.Option("--hybrid-candidate-multiplier"),
+    ] = 5,
+    hybrid_rrf_k: Annotated[int, typer.Option("--hybrid-rrf-k")] = 60,
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
@@ -1239,6 +1333,7 @@ def answer(
         service, _ = _create_rag_runtime(
             retriever_name=retriever_name,
             index_dir=index_dir,
+            bm25_index_dir=bm25_index_dir,
             embedding_model_dir=embedding_model_dir,
             embedding_device=embedding_device,
             llm_tokenizer_dir=llm_tokenizer_dir,
@@ -1246,6 +1341,8 @@ def answer(
             llm_model=llm_model,
             timeout_seconds=timeout_seconds,
             allow_remote_llm=allow_remote_llm,
+            hybrid_candidate_multiplier=hybrid_candidate_multiplier,
+            hybrid_rrf_k=hybrid_rrf_k,
         )
         rag_answer = service.answer(
             query,
@@ -1271,6 +1368,9 @@ def answer(
     typer.echo(f"質問: {rag_answer.query}")
     typer.echo(f"Retriever: {rag_answer.retriever_name}")
     typer.echo(f"回答: {rag_answer.answer or '(生成失敗)'}")
+    typer.echo(f"信頼度: {rag_answer.evidence_assessment.confidence_level}")
+    if rag_answer.answer_verification is not None:
+        typer.echo(f"追加検証: {rag_answer.answer_verification.verdict or '失敗'}")
     typer.echo("引用:")
     if rag_answer.citations:
         for citation in rag_answer.citations:
@@ -1290,6 +1390,10 @@ def evaluate_rag(
     index_dir: Annotated[Path, typer.Option("--index-dir")] = Path("artifacts")
     / "indexes"
     / "dense",
+    bm25_index_dir: Annotated[
+        Path,
+        typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
+    ] = Path("artifacts") / "indexes" / "bm25",
     embedding_model_dir: Annotated[Path, typer.Option("--embedding-model-dir")] = Path("artifacts")
     / "models"
     / "embeddings"
@@ -1306,6 +1410,11 @@ def evaluate_rag(
     / "evaluation"
     / "rag-qwen3",
     top_k: Annotated[int, typer.Option("--top-k")] = 10,
+    hybrid_candidate_multiplier: Annotated[
+        int,
+        typer.Option("--hybrid-candidate-multiplier"),
+    ] = 5,
+    hybrid_rrf_k: Annotated[int, typer.Option("--hybrid-rrf-k")] = 60,
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
@@ -1319,6 +1428,7 @@ def evaluate_rag(
         service, client = _create_rag_runtime(
             retriever_name=retriever_name,
             index_dir=index_dir,
+            bm25_index_dir=bm25_index_dir,
             embedding_model_dir=embedding_model_dir,
             embedding_device=embedding_device,
             llm_tokenizer_dir=llm_tokenizer_dir,
@@ -1326,6 +1436,8 @@ def evaluate_rag(
             llm_model=llm_model,
             timeout_seconds=timeout_seconds,
             allow_remote_llm=allow_remote_llm,
+            hybrid_candidate_multiplier=hybrid_candidate_multiplier,
+            hybrid_rrf_k=hybrid_rrf_k,
         )
         health = client.health_check()
         if not health.is_healthy:
@@ -1344,13 +1456,22 @@ def evaluate_rag(
             manifest={
                 "schema_version": 1,
                 "retriever": retriever_name.lower(),
+                "index_dir": index_dir.as_posix(),
+                "bm25_index_dir": (
+                    bm25_index_dir.as_posix() if retriever_name.lower() == "hybrid" else None
+                ),
                 "llm_model": llm_model,
                 "llm_base_url": llm_base_url,
                 "query_file_sha256": calculate_query_file_sha256(queries),
                 "prompt_id": prompt_builder.prompt_id,
                 "prompt_sha256": prompt_builder.prompt_sha256,
+                "evidence_confidence_policy": EVIDENCE_CONFIDENCE_POLICY_ID,
+                "answer_verifier_prompt_id": ANSWER_VERIFIER_PROMPT_ID,
+                "answer_verifier_prompt_sha256": RagAnswerVerifier().prompt_sha256,
                 "parameters": {
                     "top_k": top_k,
+                    "hybrid_candidate_multiplier": hybrid_candidate_multiplier,
+                    "hybrid_rrf_k": hybrid_rrf_k,
                     "max_contexts": max_contexts,
                     "max_contexts_per_document": max_contexts_per_document,
                     "context_token_budget": context_token_budget,
@@ -1378,6 +1499,9 @@ def evaluate_rag(
     typer.echo(f"生成成功: {summary.generation_success_count}")
     typer.echo(f"生成失敗: {summary.generation_failed_count}")
     typer.echo(f"コンテキストなし: {summary.no_context_count}")
+    typer.echo(f"信頼度判定による棄権: {summary.low_confidence_abstention_count}")
+    typer.echo(f"中信頼回答の追加検証: {summary.answer_verification_attempt_count}")
+    typer.echo(f"追加検証による修正: {summary.answer_verification_revised_count}")
     typer.echo(f"引用あり: {summary.answers_with_citations}")
     typer.echo(f"架空引用あり: {summary.answers_with_unknown_citations}")
     typer.echo(f"出力先: {output_dir.resolve()}")
@@ -1391,12 +1515,16 @@ def submit(
     ],
     retriever_name: Annotated[
         str,
-        typer.Option("--retriever", help="使用する検索器。bm25またはdense。"),
+        typer.Option("--retriever", help="使用する検索器。bm25/dense/hybrid。"),
     ] = "dense",
     index_dir: Annotated[
         Path,
         typer.Option("--index-dir", help="検索インデックスの保存先。"),
     ] = Path("artifacts") / "indexes" / "dense",
+    bm25_index_dir: Annotated[
+        Path,
+        typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
+    ] = Path("artifacts") / "indexes" / "bm25",
     embedding_model_dir: Annotated[
         Path,
         typer.Option("--embedding-model-dir", help="Dense検索用モデル。"),
@@ -1430,6 +1558,11 @@ def submit(
         typer.Option("--run-dir", help="回答根拠と実行条件の保存先。"),
     ] = Path("artifacts") / "runs" / "submission",
     top_k: Annotated[int, typer.Option("--top-k")] = 10,
+    hybrid_candidate_multiplier: Annotated[
+        int,
+        typer.Option("--hybrid-candidate-multiplier"),
+    ] = 5,
+    hybrid_rrf_k: Annotated[int, typer.Option("--hybrid-rrf-k")] = 60,
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
@@ -1455,6 +1588,7 @@ def submit(
         service, client = _create_rag_runtime(
             retriever_name=retriever_name,
             index_dir=index_dir,
+            bm25_index_dir=bm25_index_dir,
             embedding_model_dir=embedding_model_dir,
             embedding_device=embedding_device,
             llm_tokenizer_dir=llm_tokenizer_dir,
@@ -1464,6 +1598,8 @@ def submit(
             allow_remote_llm=allow_remote_llm,
             prompt_builder=prompt_builder,
             token_counter=token_counter,
+            hybrid_candidate_multiplier=hybrid_candidate_multiplier,
+            hybrid_rrf_k=hybrid_rrf_k,
         )
         health = client.health_check()
         if not health.is_healthy:
@@ -1496,13 +1632,22 @@ def submit(
                 "schema_version": 1,
                 "questions_sha256": calculate_questions_sha256(questions),
                 "retriever": normalized_retriever,
+                "index_dir": index_dir.as_posix(),
+                "bm25_index_dir": (
+                    bm25_index_dir.as_posix() if normalized_retriever == "hybrid" else None
+                ),
                 "llm_model": llm_model,
                 "llm_base_url": llm_base_url,
                 "prompt_id": prompt_builder.prompt_id,
                 "prompt_sha256": prompt_builder.prompt_sha256,
+                "evidence_confidence_policy": EVIDENCE_CONFIDENCE_POLICY_ID,
+                "answer_verifier_prompt_id": ANSWER_VERIFIER_PROMPT_ID,
+                "answer_verifier_prompt_sha256": RagAnswerVerifier().prompt_sha256,
                 "answer_token_upper_bound": "llm-tokenizer",
                 "parameters": {
                     "top_k": top_k,
+                    "hybrid_candidate_multiplier": hybrid_candidate_multiplier,
+                    "hybrid_rrf_k": hybrid_rrf_k,
                     "max_contexts": max_contexts,
                     "max_contexts_per_document": max_contexts_per_document,
                     "context_token_budget": context_token_budget,
@@ -1532,6 +1677,9 @@ def submit(
     typer.echo(f"生成成功: {summary.generation_succeeded_count}")
     typer.echo(f"生成失敗: {summary.generation_failed_count}")
     typer.echo(f"フォールバック回答: {summary.fallback_answer_count}")
+    typer.echo(f"信頼度判定による棄権: {summary.low_confidence_abstention_count}")
+    typer.echo(f"中信頼回答の追加検証: {summary.answer_verification_attempt_count}")
+    typer.echo(f"追加検証による修正: {summary.answer_verification_revised_count}")
     typer.echo(f"上限による切り詰め: {summary.truncated_answer_count}")
     typer.echo(f"最大回答token上限: {summary.maximum_answer_token_upper_bound:,}")
     typer.echo(f"処理時間: {summary.elapsed_seconds:.2f}s")
@@ -1558,6 +1706,7 @@ def _create_rag_runtime(
     *,
     retriever_name: str,
     index_dir: Path,
+    bm25_index_dir: Path,
     embedding_model_dir: Path,
     embedding_device: str,
     llm_tokenizer_dir: Path,
@@ -1565,13 +1714,19 @@ def _create_rag_runtime(
     llm_model: str,
     timeout_seconds: float,
     allow_remote_llm: bool,
+    hybrid_candidate_multiplier: int,
+    hybrid_rrf_k: int,
     prompt_builder: RagPromptBuilder | None = None,
     token_counter: TokenCounter | None = None,
 ) -> tuple[RagAnswerService, OpenAiCompatibleGenerationClient]:
     normalized_retriever = retriever_name.lower()
     if normalized_retriever == "bm25":
-        retriever: Retriever = Bm25Retriever(load_bm25_index(index_dir))
-    elif normalized_retriever == "dense":
+        retriever: Retriever = Bm25Retriever(
+            load_bm25_index(index_dir),
+            candidate_multiplier=hybrid_candidate_multiplier,
+            rrf_k=hybrid_rrf_k,
+        )
+    elif normalized_retriever in {"dense", "hybrid"}:
         embedding_model = SentenceTransformerDenseEmbeddingModel(
             EmbeddingModelOptions(
                 model_dir=embedding_model_dir,
@@ -1580,9 +1735,28 @@ def _create_rag_runtime(
                 local_files_only=True,
             )
         )
-        retriever = DenseRetriever(load_dense_index(index_dir), embedding_model)
+        loaded_dense_index = load_dense_index(index_dir)
+        dense_retriever = DenseRetriever(loaded_dense_index, embedding_model)
+        if normalized_retriever == "dense":
+            retriever = dense_retriever
+        else:
+            loaded_bm25_index = load_bm25_index(bm25_index_dir)
+            _hybrid_index_source_sha256(
+                loaded_dense_index.manifest,
+                loaded_bm25_index.manifest,
+            )
+            retriever = HybridRetriever(
+                dense_retriever,
+                Bm25Retriever(
+                    loaded_bm25_index,
+                    candidate_multiplier=hybrid_candidate_multiplier,
+                    rrf_k=hybrid_rrf_k,
+                ),
+                candidate_multiplier=hybrid_candidate_multiplier,
+                rrf_k=hybrid_rrf_k,
+            )
     else:
-        raise ValueError("retrieverはbm25またはdenseを指定してください。")
+        raise ValueError("retrieverはbm25、dense、hybridのいずれかを指定してください。")
     generation_client = OpenAiCompatibleGenerationClient(
         base_url=llm_base_url,
         model=llm_model,
@@ -1616,9 +1790,13 @@ def evaluate_search(
         Path,
         typer.Option("--index-dir", help="検索インデックスの保存先。"),
     ] = Path("artifacts") / "indexes" / "bm25",
+    bm25_index_dir: Annotated[
+        Path,
+        typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
+    ] = Path("artifacts") / "indexes" / "bm25",
     retriever: Annotated[
         str,
-        typer.Option("--retriever", help="評価する検索器。bm25またはdense。"),
+        typer.Option("--retriever", help="評価する検索器。bm25/dense/hybrid。"),
     ] = "bm25",
     model_dir: Annotated[
         Path,
@@ -1690,8 +1868,33 @@ def evaluate_search(
                 )
             )
             search_retriever = DenseRetriever(loaded_dense_index, embedding_model)
+        elif normalized_retriever == "hybrid":
+            loaded_dense_index = load_dense_index(index_dir)
+            loaded_bm25_index = load_bm25_index(bm25_index_dir)
+            index_source_sha256 = _hybrid_index_source_sha256(
+                loaded_dense_index.manifest,
+                loaded_bm25_index.manifest,
+            )
+            embedding_model = SentenceTransformerDenseEmbeddingModel(
+                EmbeddingModelOptions(
+                    model_dir=model_dir,
+                    requested_device=device,
+                    requested_dtype=model_dtype,
+                    local_files_only=True,
+                )
+            )
+            search_retriever = HybridRetriever(
+                DenseRetriever(loaded_dense_index, embedding_model),
+                Bm25Retriever(
+                    loaded_bm25_index,
+                    candidate_multiplier=candidate_multiplier,
+                    rrf_k=rrf_k,
+                ),
+                candidate_multiplier=candidate_multiplier,
+                rrf_k=rrf_k,
+            )
         else:
-            raise ValueError("--retrieverはbm25またはdenseを指定してください。")
+            raise ValueError("--retrieverはbm25、dense、hybridのいずれかを指定してください。")
 
         evaluation_result = SearchEvaluationService(search_retriever).evaluate(
             evaluation_queries,
@@ -1788,6 +1991,21 @@ def _dense_index_source_sha256(manifest: Mapping[str, object]) -> str:
     if not isinstance(value, str):
         raise ValueError("manifest.source.chunks_sha256が文字列ではありません。")
     return value
+
+
+def _hybrid_index_source_sha256(
+    dense_manifest: Mapping[str, object],
+    bm25_manifest: Mapping[str, object],
+) -> str:
+    """DenseとBM25が同一chunksから構築されていることを確認する。"""
+    dense_sha256 = _dense_index_source_sha256(dense_manifest)
+    bm25_sha256 = _index_source_sha256(bm25_manifest)
+    if dense_sha256 != bm25_sha256:
+        raise ValueError(
+            "Dense indexとBM25 indexの入力chunks SHA-256が一致しません: "
+            f"dense={dense_sha256} bm25={bm25_sha256}"
+        )
+    return dense_sha256
 
 
 def _load_embedding_model_manifest(model_dir: Path) -> dict[str, object]:

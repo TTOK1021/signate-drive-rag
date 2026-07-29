@@ -127,6 +127,21 @@ def _summarize(
         ),
         generation_failed_count=sum(item.error_type is not None for item in items),
         fallback_answer_count=sum(item.used_fallback for item in items),
+        low_confidence_abstention_count=sum(
+            item.rag_answer is not None and not item.rag_answer.evidence_assessment.is_sufficient
+            for item in items
+        ),
+        answer_verification_attempt_count=sum(
+            item.rag_answer is not None and item.rag_answer.answer_verification is not None
+            for item in items
+        ),
+        answer_verification_revised_count=sum(
+            item.rag_answer is not None
+            and item.rag_answer.answer_verification is not None
+            and item.rag_answer.answer_verification.verdict == "revise"
+            and item.rag_answer.evidence_assessment.is_sufficient
+            for item in items
+        ),
         truncated_answer_count=sum(item.was_truncated for item in items),
         answers_with_citations=sum(
             item.rag_answer is not None and bool(item.rag_answer.citations) for item in items

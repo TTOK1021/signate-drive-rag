@@ -32,7 +32,7 @@ def test_submission_service_continues_after_one_generation_failure(
     )
 
     assert [item.index for item in result.items] == [1, 2]
-    assert result.items[0].answer == "提供された資料からは確認できません"
+    assert result.items[0].answer == "わかりません。"
     assert result.items[0].error_type == "GenerationFailed"
     assert result.items[1].answer == "契約金額は100万円です"
     assert result.items[1].error_type is None
@@ -40,3 +40,6 @@ def test_submission_service_continues_after_one_generation_failure(
     assert result.summary.generation_succeeded_count == 1
     assert result.summary.generation_failed_count == 1
     assert result.summary.fallback_answer_count == 1
+    assert result.summary.low_confidence_abstention_count == 0
+    assert result.summary.answer_verification_attempt_count == 1
+    assert result.summary.answer_verification_revised_count == 0

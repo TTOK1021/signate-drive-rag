@@ -1,6 +1,7 @@
 """根拠付きRAG回答で使用する不変モデル。"""
 
 from dataclasses import dataclass
+from typing import Literal
 
 from signate_drive_rag.citation import CitationValidation
 from signate_drive_rag.domain.extracted_document import JsonValue
@@ -19,6 +20,7 @@ class RagContext:
     unit_type: str
     parser_name: str
     retrieval_score: float
+    channel_ranks: dict[str, int]
     text: str
     metadata: dict[str, JsonValue]
     token_count: int
@@ -100,6 +102,34 @@ class RagIssue:
 
 
 @dataclass(frozen=True, slots=True)
+class RagEvidenceAssessment:
+    """回答を生成・採用できる根拠強度の判定結果。"""
+
+    is_sufficient: bool
+    confidence_level: Literal["high", "medium", "low"]
+    stage: str
+    reason: str
+    required_hints: tuple[str, ...]
+    matched_hints: tuple[str, ...]
+    candidate_answer: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RagAnswerVerification:
+    """中信頼回答に対するLLM検証の監査情報。"""
+
+    succeeded: bool
+    verdict: str | None
+    answer: str | None
+    reason: str
+    model: str
+    finish_reason: str | None
+    request_id: str | None
+    usage: TokenUsage
+    elapsed_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class RagAnswer:
     """検索・コンテキスト・回答生成の結果。"""
 
@@ -117,6 +147,8 @@ class RagAnswer:
     timing: RagTiming
     usage: TokenUsage
     issues: tuple[RagIssue, ...]
+    evidence_assessment: RagEvidenceAssessment
+    answer_verification: RagAnswerVerification | None
     selected_contexts: tuple[RagContext, ...]
     context_summary: RagContextBuildSummary
     generation_succeeded: bool
@@ -145,6 +177,10 @@ class RagEvaluationSummary:
     answers_without_citations: int
     answers_with_unknown_citations: int
     insufficient_evidence_answers: int
+    low_confidence_abstention_count: int
+    answer_verification_attempt_count: int
+    answer_verification_succeeded_count: int
+    answer_verification_revised_count: int
     mean_retrieval_seconds: float
     mean_context_build_seconds: float
     mean_generation_seconds: float

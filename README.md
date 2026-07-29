@@ -3,7 +3,7 @@
 SIGNATE「AI Engineering Challenge ～煩雑な社内ドライブをハックせよ～」向けの、
 ローカル完結型RAGシステムです。
 
-共有ドライブ内の多形式ファイルを汎用的に抽出・チャンク化し、BM25またはDense検索で
+共有ドライブ内の多形式ファイルを汎用的に抽出・チャンク化し、BM25・Dense・Hybrid検索で
 根拠を取得したうえで、ローカルOSS LLMから回答を生成します。質問CSVを一括処理し、
 コンペ提出形式の`predictions.csv`とzipを生成できます。
 
@@ -23,7 +23,8 @@ SIGNATE「AI Engineering Challenge ～煩雑な社内ドライブをハックせ
 | チャンク化 | 文書・表向け分割、重複幅、文字数上限 |
 | Sparse検索 | BM25、複数検索チャネル、RRF |
 | Dense検索 | BGE-M3、FAISS `IndexFlatIP`、ローカルモデル |
-| 回答生成 | Qwen3-8B-AWQ、vLLM OpenAI互換API、引用検証 |
+| Hybrid検索 | DenseとBM25のRRF統合、原本手掛かりによる加点・限定 |
+| 回答生成 | Qwen3-8B-AWQ、vLLM OpenAI互換API、3段階信頼度・回答再検証 |
 | 評価 | 検索評価、Retriever比較、複数質問RAG評価 |
 | コンペ提出 | 質問CSV一括回答、1000token安全上限、CSV・zip・監査成果物 |
 
@@ -180,6 +181,21 @@ uv run signate-drive-rag dense-search \
   --device cpu
 ```
 
+DenseとBM25をRRF統合し、質問に明示されたファイル名を優先する検索:
+
+```bash
+uv run signate-drive-rag hybrid-search \
+  --dense-index-dir ./artifacts/indexes/dense \
+  --bm25-index-dir ./artifacts/corpus_builds/full-corpus-v1/indexes/bm25 \
+  --model-dir ./artifacts/models/embeddings/bge-m3 \
+  --query "確認したい質問" \
+  --top-k 10 \
+  --device cpu
+```
+
+両indexは同一の`chunks.jsonl`から構築されている必要があります。manifestの入力
+SHA-256が異なる場合、誤った順位統合を防ぐためコマンドは失敗します。
+
 ## 3. ローカルLLM起動
 
 Qwen3-8B-AWQを準備します。この工程だけHugging Faceへ接続します。
@@ -251,7 +267,18 @@ uv run signate-drive-rag answer \
 ```
 
 回答JSONには、提出回答だけでなく、引用、検索順位、原本相対パス、locator、処理時間、
-token使用量、検出した問題を保存します。
+token使用量、検出した問題、根拠信頼度の判定理由を保存します。
+
+Hybrid検索は質問先頭の組織表現と明示ファイル名を候補パスへ照合します。片方だけが
+一致した場合はpathチャネルでソフト加点し、他候補は残します。組織名とファイル名が
+同じ原本へ一致した場合だけ、その原本集合へ限定してからRRFを適用します。
+
+回答信頼度は`high`、`medium`、`low`の3段階です。初回の具体回答は`medium`として
+追加のLLM検証を1回行い、質問が求める対象・属性・関係・範囲と根拠が一致した
+`accept`または`revise`だけを`high`へ昇格します。`reject`、検証失敗、明示ソースとの
+不一致、決定的な処理で未検証の計算・複数資料比較は根拠不足回答へ置き換えます。
+候補回答と検証結果は`evidence_assessment.candidate_answer`と`answer_verification`へ
+残るため、提出内容と監査内容を分離できます。
 
 ## 5. コンペ提出物生成
 
@@ -264,8 +291,9 @@ valid質問での事前確認:
 ```bash
 uv run signate-drive-rag submit \
   --questions ./share/質問回答/questions_valid.csv \
-  --retriever dense \
+  --retriever hybrid \
   --index-dir ./artifacts/indexes/dense \
+  --bm25-index-dir ./artifacts/corpus_builds/full-corpus-v1/indexes/bm25 \
   --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
   --embedding-device cpu \
   --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
@@ -282,8 +310,9 @@ test質問から提出物を生成:
 ```bash
 uv run signate-drive-rag submit \
   --questions ./share/質問回答/questions_test.csv \
-  --retriever dense \
+  --retriever hybrid \
   --index-dir ./artifacts/indexes/dense \
+  --bm25-index-dir ./artifacts/corpus_builds/full-corpus-v1/indexes/bm25 \
   --embedding-model-dir ./artifacts/models/embeddings/bge-m3 \
   --embedding-device cpu \
   --llm-tokenizer-dir ./artifacts/models/llm/qwen3-8b-awq/model \
@@ -316,8 +345,10 @@ artifacts/runs/test-submission/
 ```
 
 提出回答からは内部引用IDと改行を除去します。`--llm-tokenizer-dir`のtokenizerで
-回答token数を計測し、1000token以内に制限します。根拠、引用、生成失敗、
-切り詰め有無は`answers.jsonl`へ残ります。
+回答token数を計測し、1000token以内に制限します。根拠、引用、生成失敗、信頼度判定、
+追加検証、切り詰め有無は`answers.jsonl`へ残ります。`summary.json`では
+`low_confidence_abstention_count`に加え、`answer_verification_attempt_count`と
+`answer_verification_revised_count`で追加検証の実行数と修正数を確認できます。
 
 提出前の最低限の確認:
 
@@ -345,6 +376,9 @@ print("空回答:", sum(not row[1].strip() for row in predictions))
 print("重複index:", len(predictions) - len({row[0] for row in predictions}))
 print("zip内容:", zip_files)
 print("生成失敗:", summary["generation_failed_count"])
+print("信頼度判定による棄権:", summary["low_confidence_abstention_count"])
+print("追加検証:", summary["answer_verification_attempt_count"])
+print("追加検証による修正:", summary["answer_verification_revised_count"])
 print("切り詰め:", summary["truncated_answer_count"])
 PY
 ```
@@ -383,6 +417,7 @@ uv run signate-drive-rag evaluate-rag \
 | `build-dense-index` | BGE-M3 + FAISS index構築 |
 | `search` | BM25検索 |
 | `dense-search` | Dense検索 |
+| `hybrid-search` | Dense・BM25・明示ファイル名一致のRRF統合検索 |
 | `answer` | 単発の根拠付きRAG回答 |
 | `evaluate-search` | 複数質問による検索評価 |
 | `compare-retrievers` | Retriever評価比較 |
@@ -429,8 +464,10 @@ uv run pytest -m ocr_real
 
 ## 既知の制約
 
-- Dense検索は単体ベースラインで、Cross Encoderによる再ランキングは未実装
+- Hybrid検索はRRFと原本手掛かりによる加点・限定までで、Cross Encoderは未実装
 - 数値計算、表集計、複数資料比較を質問意図から自動実行するAgent機能は未実装
+- 計算・複数資料比較は決定的な検証処理が未実装のため、信頼度判定で棄権する
+- 具体回答には追加のLLM検証を1回行うため、生成時間とtoken使用量が増える
 - OCRは文字抽出が中心で、グラフの視覚的意味理解は限定的
 - 8GB GPUではCPUオフロードを使うため、LLM生成速度が低下する
 - 回答品質は検索結果とチャンク粒度に強く依存する

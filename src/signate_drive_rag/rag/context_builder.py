@@ -85,6 +85,7 @@ class RagContextBuilder:
                     unit_type=result.unit_type,
                     parser_name=result.parser_name,
                     retrieval_score=result.score,
+                    channel_ranks=result.channel_ranks,
                     text=text,
                     metadata=result.metadata,
                     token_count=token_count,
