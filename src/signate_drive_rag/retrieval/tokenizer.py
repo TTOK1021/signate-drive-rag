@@ -25,6 +25,8 @@ _CONTEXT_METADATA_KEYS = (
     "headers",
     "cell_type",
     "output_type",
+    "styled_text",
+    "styled_cells",
 )
 
 
@@ -101,4 +103,26 @@ def _format_context_value(value: JsonValue) -> str:
         return str(value)
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
         return " ".join(cast(list[str], value))
+    if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+        return _format_style_records(cast(list[dict[str, JsonValue]], value))
     return ""
+
+
+def _format_style_records(records: list[dict[str, JsonValue]]) -> str:
+    """検索に必要な文字列と色だけを上限付きで索引へ含める。"""
+    parts: list[str] = []
+    keys = (
+        "coordinate",
+        "text",
+        "value",
+        "font_color",
+        "font_color_name",
+        "fill_color",
+        "highlight_color",
+        "highlight_color_name",
+    )
+    for record in records[:20]:
+        values = [str(record[key]) for key in keys if record.get(key) not in (None, "")]
+        if values:
+            parts.append(" ".join(values))
+    return " ".join(parts)

@@ -48,6 +48,26 @@ def test_split_text_adds_overlap_without_losing_text() -> None:
     assert "abc" in "".join(chunks)
 
 
+def test_split_text_advances_past_short_boundary_before_long_line() -> None:
+    """開始直後の区切りで1文字ずつ再走査しないことを確認する。"""
+    segments = split_text(
+        "a\n" + "x" * 200 + "\n",
+        max_chars=100,
+        overlap_chars=20,
+    )
+
+    assert [segment.start for segment in segments] == [0, 2, 82, 162]
+    assert len(segments) == 4
+
+
+def test_split_text_keeps_repeated_lines_to_a_bounded_segment_count() -> None:
+    """短い改行が連続してもチャンク数が入力文字数相当に膨張しないことを確認する。"""
+    segments = split_text("a\n" * 1_000, max_chars=100, overlap_chars=20)
+
+    assert len(segments) <= 30
+    assert all(segment.end > segment.start for segment in segments)
+
+
 def test_split_text_handles_empty_one_character_and_japanese() -> None:
     """空文字、1文字、日本語を文字単位で処理する。"""
     assert texts("", max_chars=3) == []

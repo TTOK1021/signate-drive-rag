@@ -53,7 +53,7 @@ def test_hybrid_search_command_fuses_indexes_and_displays_path_channel(
     monkeypatch.setattr(
         cli,
         "load_bm25_index",
-        lambda _: SimpleNamespace(manifest=bm25_manifest),
+        lambda _: SimpleNamespace(manifest=bm25_manifest, records=()),
     )
     monkeypatch.setattr(cli, "SentenceTransformerDenseEmbeddingModel", lambda _: object())
     monkeypatch.setattr(
@@ -117,3 +117,62 @@ def test_hybrid_search_command_rejects_indexes_from_different_corpora(
 
     assert command_result.exit_code == 2
     assert "入力chunks SHA-256が一致しません" in command_result.stderr
+
+
+def test_hybrid_search_command_applies_cross_encoder_reranking(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    """明示指定時だけhybrid候補をCross-Encoder再ランキングへ渡す。"""
+    dense_manifest = {"source": {"chunks_sha256": "same"}}
+    bm25_manifest = {"source_sha256": "same"}
+    monkeypatch.setattr(
+        cli,
+        "load_dense_index",
+        lambda _: SimpleNamespace(manifest=dense_manifest),
+    )
+    monkeypatch.setattr(
+        cli,
+        "load_bm25_index",
+        lambda _: SimpleNamespace(manifest=bm25_manifest, records=()),
+    )
+    monkeypatch.setattr(cli, "SentenceTransformerDenseEmbeddingModel", lambda _: object())
+    monkeypatch.setattr(
+        cli,
+        "DenseRetriever",
+        lambda *_: FakeRetriever((_result("dense", "資料/a.txt", "dense"),)),
+    )
+    monkeypatch.setattr(
+        cli,
+        "Bm25Retriever",
+        lambda *_args, **_kwargs: FakeRetriever((_result("bm25", "資料/b.txt", "content_word"),)),
+    )
+    received: dict[str, Any] = {}
+
+    def create_reranking_retriever(candidate_retriever: Any, **kwargs: Any) -> FakeRetriever:
+        received.update(kwargs)
+        reranked = _result("reranked", "資料/c.txt", "cross_encoder")
+        return FakeRetriever((reranked,))
+
+    monkeypatch.setattr(cli, "_create_reranking_retriever", create_reranking_retriever)
+    reranker_dir = tmp_path / "reranker"
+
+    command_result = runner.invoke(
+        cli.app,
+        [
+            "hybrid-search",
+            "--query",
+            "質問",
+            "--rerank",
+            "--reranker-model-dir",
+            str(reranker_dir),
+            "--rerank-candidate-multiplier",
+            "4",
+        ],
+    )
+
+    assert command_result.exit_code == 0, command_result.stdout
+    assert "再ランキング: 有効" in command_result.stdout
+    assert "cross_encoder=1" in command_result.stdout
+    assert received["model_dir"] == reranker_dir
+    assert received["candidate_multiplier"] == 4

@@ -86,6 +86,26 @@ def test_build_bm25_index_handles_empty_corpus() -> None:
     assert index.manifest["record_count"] == 0
 
 
+def test_build_bm25_index_applies_shared_search_index_policy() -> None:
+    """lockファイルを登録せず、選別件数をmanifestへ記録する。"""
+    index = build_bm25_index(
+        (
+            chunk("lock", "package data", relative_path="project/uv.lock"),
+            chunk("text", "検索対象", relative_path="project/readme.txt"),
+        ),
+        source_sha256="sha",
+    )
+
+    assert [record.chunk_id for record in index.records] == ["text"]
+    assert index.manifest["index_policy"] == {
+        "name": "search_index_v1",
+        "input_chunk_count": 2,
+        "indexed_chunk_count": 1,
+        "excluded_suffixes": [".lock"],
+        "excluded_by_reason": {"excluded_suffix": 1},
+    }
+
+
 def test_loaded_empty_corpus_returns_empty_results(tmp_path: Path) -> None:
     """空コーパスの保存・読込後検索は空結果を返す。"""
     index = build_bm25_index((), source_sha256="empty")

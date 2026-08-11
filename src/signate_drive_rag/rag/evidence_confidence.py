@@ -28,8 +28,19 @@ _MULTI_SOURCE_MARKERS = (
     "変更前と変更後",
     "全案件",
 )
+_STRUCTURAL_NUMBER_QUERY_MARKERS = (
+    "章番号",
+    "何章",
+    "どの章",
+    "何番目の章",
+    "見出し番号",
+)
+_STRUCTURAL_METADATA_KEYS = ("heading_path", "heading", "section_title")
+_STANDALONE_CHAPTER_PATTERN = re.compile(
+    r"^\s*(?:第\s*)?(?P<number>\d+)\s*章?\s*(?:です|でした)?[。.]*\s*$"
+)
 _NO_EVIDENCE_ANSWER = "提供された資料からは確認できません"
-EVIDENCE_CONFIDENCE_POLICY_ID = "source_alignment_and_semantic_verification_v2"
+EVIDENCE_CONFIDENCE_POLICY_ID = "source_alignment_and_semantic_verification_v3"
 
 
 class EvidenceConfidenceEvaluator:
@@ -70,7 +81,8 @@ class EvidenceConfidenceEvaluator:
                 matched_hints=tuple(matched_hints),
                 candidate_answer=None,
             )
-        if any(marker in query for marker in _COMPUTATION_MARKERS):
+        has_deterministic_result = _has_deterministic_result(contexts)
+        if any(marker in query for marker in _COMPUTATION_MARKERS) and not has_deterministic_result:
             return RagEvidenceAssessment(
                 is_sufficient=False,
                 confidence_level="low",
@@ -80,7 +92,9 @@ class EvidenceConfidenceEvaluator:
                 matched_hints=tuple(matched_hints),
                 candidate_answer=None,
             )
-        if any(marker in query for marker in _MULTI_SOURCE_MARKERS):
+        if any(marker in query for marker in _MULTI_SOURCE_MARKERS) and not (
+            has_deterministic_result or _has_linked_source_evidence(contexts)
+        ):
             return RagEvidenceAssessment(
                 is_sufficient=False,
                 confidence_level="low",
@@ -137,6 +151,7 @@ class EvidenceConfidenceEvaluator:
     def assess_verified_answer(
         self,
         *,
+        query: str,
         verdict: str,
         answer: str,
         reason: str,
@@ -150,6 +165,19 @@ class EvidenceConfidenceEvaluator:
                 confidence_level="low",
                 stage="answer_verification",
                 reason=reason or "回答検証器が候補回答を棄却しました。",
+                required_hints=previous.required_hints,
+                matched_hints=previous.matched_hints,
+                candidate_answer=previous.candidate_answer,
+            )
+        if _requires_structural_number(query) and not _is_structural_number_supported(
+            answer,
+            contexts,
+        ):
+            return RagEvidenceAssessment(
+                is_sufficient=False,
+                confidence_level="low",
+                stage="answer_verification",
+                reason="章番号を見出し階層から確認できません。",
                 required_hints=previous.required_hints,
                 matched_hints=previous.matched_hints,
                 candidate_answer=previous.candidate_answer,
@@ -225,8 +253,58 @@ def _has_unsupported_number(
     )
     if not answer_numbers:
         return False
-    combined_context = compact_text("".join(context.text for context in contexts))
+    combined_context = compact_text(
+        "".join(
+            (context.text + " " + " ".join(_structural_metadata_values(context)))
+            for context in contexts
+        )
+    )
     return any(number not in combined_context for number in answer_numbers)
+
+
+def _has_deterministic_result(contexts: tuple[RagContext, ...]) -> bool:
+    return any(
+        isinstance(context.metadata.get("deterministic_operation"), str) for context in contexts
+    )
+
+
+def _has_linked_source_evidence(contexts: tuple[RagContext, ...]) -> bool:
+    paths = {context.relative_path for context in contexts}
+    has_version_relation = any(
+        context.metadata.get("source_relation") == "version_variant" for context in contexts
+    )
+    return has_version_relation and len(paths) >= 2
+
+
+def _requires_structural_number(query: str) -> bool:
+    return any(marker in query for marker in _STRUCTURAL_NUMBER_QUERY_MARKERS)
+
+
+def _is_structural_number_supported(
+    answer: str,
+    contexts: tuple[RagContext, ...],
+) -> bool:
+    candidate = _CITATION_PATTERN.sub("", answer)
+    match = _STANDALONE_CHAPTER_PATTERN.fullmatch(candidate)
+    if match is None:
+        return False
+    number_pattern = re.compile(rf"(?<!\d){re.escape(match.group('number'))}(?!\d)")
+    return any(
+        number_pattern.search(value) is not None
+        for context in contexts
+        for value in _structural_metadata_values(context)
+    )
+
+
+def _structural_metadata_values(context: RagContext) -> tuple[str, ...]:
+    values: list[str] = []
+    for key in _STRUCTURAL_METADATA_KEYS:
+        value = context.metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            values.append(value)
+        elif isinstance(value, list):
+            values.extend(item for item in value if isinstance(item, str) and item.strip())
+    return tuple(values)
 
 
 def _character_ngrams(text: str, *, size: int) -> set[str]:

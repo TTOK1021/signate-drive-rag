@@ -1,6 +1,6 @@
 """保存済みBM25インデックスを用いた検索処理。"""
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from signate_drive_rag.retrieval.models import (
     CONTENT_NGRAM_CHANNEL,
@@ -22,6 +22,15 @@ class Retriever(Protocol):
 
     def search(self, query: str, top_k: int) -> tuple[SearchResult, ...]:
         """質問文に対する上位検索結果を返す。"""
+        ...
+
+
+@runtime_checkable
+class CandidateExpandingRetriever(Protocol):
+    """再ランキング専用の派生候補を追加できる検索器。"""
+
+    def search_candidates(self, query: str, top_k: int) -> tuple[SearchResult, ...]:
+        """通常候補へ派生候補を加えた再ランキング用集合を返す。"""
         ...
 
 

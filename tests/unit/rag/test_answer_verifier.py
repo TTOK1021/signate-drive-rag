@@ -13,12 +13,15 @@ def test_answer_verifier_builds_separated_messages() -> None:
         query="担当者は誰ですか",
         context_text="[S1] 担当者は田中です",
         candidate_answer="田中",
+        answer_contract="形式: 単一の値または名称\n最大文数: 1",
     )
 
     assert [message.role for message in messages] == ["system", "user"]
     assert "<candidate>" in messages[1].content
     assert "<references>" in messages[1].content
-    assert verifier.prompt_id == "answer_verifier_v1"
+    assert "回答契約:" in messages[1].content
+    assert "最大文数: 1" in messages[1].content
+    assert verifier.prompt_id == "answer_verifier_v3"
     assert len(verifier.prompt_sha256) == 64
 
 
@@ -46,3 +49,13 @@ def test_answer_verifier_rejects_invalid_output(content: str) -> None:
     """不正形式や未知の判定を推測で受け入れない。"""
     with pytest.raises(AnswerVerificationParseError):
         RagAnswerVerifier().parse(content)
+
+
+def test_answer_verifier_reuses_candidate_for_empty_accept_answer() -> None:
+    """acceptでanswerだけ空の場合は、検証済み候補をそのまま採用する。"""
+    parsed = RagAnswerVerifier().parse(
+        '{"verdict":"accept","answer":"","reason":"対象と属性が一致"}',
+        candidate_answer="未連絡",
+    )
+
+    assert parsed.answer == "未連絡"

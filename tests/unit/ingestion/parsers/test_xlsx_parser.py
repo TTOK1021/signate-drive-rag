@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.table import Table
 
@@ -40,6 +41,10 @@ def make_complex_workbook(path: Path) -> None:
     schedule.row_dimensions[2].hidden = True
     schedule.column_dimensions["D"].hidden = True
     schedule.add_table(Table(displayName="ScheduleTable", ref="A1:E2"))
+    schedule.auto_filter.ref = "A1:E2"
+    schedule.auto_filter.add_filter_column(1, ["佐藤"])
+    schedule["B2"].font = Font(color="FF0000")
+    schedule["B2"].fill = PatternFill(fill_type="solid", fgColor="FFFF00")
     hidden = workbook.create_sheet("非表示")
     hidden.sheet_state = "hidden"
     hidden["A1"] = "secret"
@@ -77,6 +82,20 @@ def test_xlsx_parser_creates_workbook_sheet_and_row_block_units(tmp_path: Path) 
     assert "formula: =SUM(1,2)" in row_units[0].text
     assert row_units[0].metadata["contains_hidden_rows"] is True
     assert row_units[0].metadata["contains_hidden_columns"] is True
+    assert row_units[0].metadata["styled_cells"] == [
+        {
+            "coordinate": "B2",
+            "text": "佐藤",
+            "font_color": "rgb:00FF0000",
+            "fill_color": "rgb:00FFFF00",
+        }
+    ]
+    sheet_summary = next(
+        unit
+        for unit in first.units
+        if unit.unit_type == "xlsx_sheet_summary" and unit.metadata["sheet_name"] == "スケジュール"
+    )
+    assert sheet_summary.metadata["auto_filter"]["range"] == "A1:E2"
     assert any(issue.issue_type == "xlsx_hidden_sheet" for issue in first.issues)
     assert any(issue.issue_type == "xlsx_sheet_has_no_cells" for issue in first.issues)
     assert any(issue.issue_type == "xlsx_formula_cached_value_missing" for issue in first.issues)

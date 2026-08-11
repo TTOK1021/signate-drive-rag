@@ -11,6 +11,19 @@ from typing import Annotated
 import typer
 from dotenv import load_dotenv
 
+from signate_drive_rag.answer_evaluation import (
+    AnswerEvaluationInputError,
+    AnswerEvaluationService,
+    ChunkDiagnosticService,
+    CorpusCoverageService,
+    GeneralizationEvaluationService,
+    calculate_evaluation_file_sha256,
+    load_prediction_answers,
+    load_reference_answers,
+    load_submission_audits,
+    save_answer_evaluation,
+    save_corpus_coverage_result,
+)
 from signate_drive_rag.audit import (
     AuditInputError,
     AuditService,
@@ -103,24 +116,49 @@ from signate_drive_rag.rag.answer_verifier import (
     ANSWER_VERIFIER_PROMPT_ID,
     RagAnswerVerifier,
 )
+from signate_drive_rag.rag.evidence_completeness import EVIDENCE_COMPLETENESS_POLICY_ID
 from signate_drive_rag.rag.evidence_confidence import EVIDENCE_CONFIDENCE_POLICY_ID
 from signate_drive_rag.rag.prompt_builder import (
     COMPETITION_PROMPT_ID,
     COMPETITION_PROMPT_PATH,
 )
+from signate_drive_rag.reranking import (
+    DEFAULT_RERANK_CANDIDATE_MULTIPLIER,
+    DEFAULT_RERANKER_BATCH_SIZE,
+    DEFAULT_RERANKER_MAX_LENGTH,
+    DEFAULT_RERANKER_MODEL_NAME,
+    DEFAULT_RERANKER_MODEL_REVISION,
+    CrossEncoderReranker,
+    RerankerModelOptions,
+    RerankerModelPrepareError,
+    RerankingError,
+    RerankingRetriever,
+    SentenceTransformerCrossEncoderModel,
+    prepare_reranker_model,
+)
 from signate_drive_rag.retrieval import (
     SEARCH_CHANNELS,
     Bm25Retriever,
+    DocumentRelationGraph,
+    EvidenceGraph,
+    EvidenceGraphError,
     HybridRetriever,
+    RelationGraphError,
     RetrievalIndexError,
     RetrievalInputError,
     Retriever,
     SearchInputError,
     build_bm25_index,
+    build_document_relation_graph,
+    build_evidence_graph,
     calculate_file_sha256,
     load_bm25_index,
+    load_document_relation_graph,
+    load_evidence_graph,
     load_retrieval_chunks,
     save_bm25_index,
+    save_document_relation_graph,
+    save_evidence_graph,
     save_search_results,
 )
 from signate_drive_rag.retrieval.models import SearchResult
@@ -626,6 +664,44 @@ def prepare_llm_model_command(
     typer.echo(f"出力先: {output_dir.resolve()}")
 
 
+@app.command("prepare-reranker-model")
+def prepare_reranker_model_command(
+    model_name: Annotated[
+        str,
+        typer.Option("--model-name", help="Hugging FaceのCross-Encoderモデル名。"),
+    ] = DEFAULT_RERANKER_MODEL_NAME,
+    revision: Annotated[
+        str,
+        typer.Option("--revision", help="取得時にcommitへ解決するrevision。"),
+    ] = DEFAULT_RERANKER_MODEL_REVISION,
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="再ランキングモデル成果物の保存先。"),
+    ] = Path("artifacts") / "models" / "rerankers" / "bge-reranker-v2-m3",
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="既存成果物を正常完了時に置き換える。"),
+    ] = False,
+) -> None:
+    """多言語Cross-Encoderをローカル利用向けに準備する。"""
+    try:
+        manifest = prepare_reranker_model(
+            model_name=model_name,
+            revision=revision,
+            output_dir=output_dir,
+            overwrite=overwrite,
+        )
+    except RerankerModelPrepareError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    typer.echo("再ランキングモデル準備を完了しました")
+    typer.echo(f"モデル: {manifest['model_name']}")
+    typer.echo(f"解決revision: {manifest['resolved_revision']}")
+    typer.echo(f"ファイル数: {manifest['file_count']}")
+    typer.echo(f"合計サイズ: {int(manifest['total_size_bytes']):,} bytes")
+    typer.echo(f"出力先: {output_dir.resolve()}")
+
+
 @app.command("llm-health")
 def llm_health(
     base_url: Annotated[
@@ -791,6 +867,9 @@ def build_dense_index(
     typer.echo(f"入力: {chunks.resolve()}")
     typer.echo(f"チャンク数: {dense_index.summary.chunk_count:,}")
     typer.echo(f"登録vector数: {dense_index.summary.indexed_vectors:,}")
+    typer.echo(
+        f"索引対象外: {dense_index.summary.chunk_count - dense_index.summary.indexed_vectors:,}"
+    )
     typer.echo(f"デバイス: {dense_index.summary.resolved_device}")
     typer.echo(f"dtype: {dense_index.summary.resolved_dtype}")
     typer.echo(f"OOM再試行: {dense_index.summary.oom_retry_count}")
@@ -964,6 +1043,7 @@ def index(
 
     typer.echo(f"入力: {chunks.resolve()}")
     typer.echo(f"チャンク数: {len(retrieval_chunks):,}")
+    typer.echo(f"索引対象チャンク数: {len(bm25_index.records):,}")
     typer.echo(f"入力SHA-256: {source_sha256}")
     typer.echo("")
     typer.echo("構築チャネル:")
@@ -976,6 +1056,64 @@ def index(
     typer.echo("  content_word/")
     typer.echo("  content_ngram/")
     typer.echo("  context_word/")
+
+
+@app.command("build-relation-graph")
+def build_relation_graph(
+    bm25_index_dir: Annotated[
+        Path,
+        typer.Option("--bm25-index-dir", help="入力BM25インデックスの保存先。"),
+    ] = Path("artifacts") / "indexes" / "bm25",
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="文書関係グラフの保存先。"),
+    ] = Path("artifacts") / "indexes" / "relation-graph",
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="既存の関係グラフを置き換える。"),
+    ] = False,
+) -> None:
+    """BM25の全recordから文書関係グラフと型付きEvidence Graphを構築する。"""
+    try:
+        loaded_index = load_bm25_index(bm25_index_dir)
+        source_sha256 = _index_source_sha256(loaded_index.manifest)
+        graph = build_document_relation_graph(
+            loaded_index.records,
+            source_sha256=source_sha256,
+        )
+        save_document_relation_graph(graph, output_dir, overwrite=overwrite)
+        evidence_graph = build_evidence_graph(
+            loaded_index.records,
+            source_sha256=source_sha256,
+        )
+        save_evidence_graph(
+            evidence_graph,
+            output_dir / "evidence",
+            overwrite=overwrite,
+        )
+    except (
+        EvidenceGraphError,
+        RetrievalIndexError,
+        RelationGraphError,
+        ValueError,
+    ) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    typer.echo(f"入力: {bm25_index_dir.resolve()}")
+    typer.echo(f"文書数: {graph.summary.document_count:,}")
+    typer.echo(f"関係数: {graph.summary.edge_count:,}")
+    typer.echo(f"原本範囲数: {graph.summary.source_scope_count:,}")
+    typer.echo("関係別:")
+    for relation_name, count in graph.summary.by_relation.items():
+        typer.echo(f"  {relation_name}: {count:,}")
+    typer.echo("")
+    typer.echo(f"Evidence node数: {evidence_graph.summary.node_count:,}")
+    typer.echo(f"Evidence edge数: {evidence_graph.summary.edge_count:,}")
+    typer.echo("Evidence node型別:")
+    for node_type, count in evidence_graph.summary.by_node_type.items():
+        typer.echo(f"  {node_type}: {count:,}")
+    typer.echo(f"出力: {output_dir.resolve()}")
 
 
 @app.command()
@@ -1129,6 +1267,10 @@ def hybrid_search(
         Path,
         typer.Option("--bm25-index-dir", help="BM25 indexの保存先。"),
     ] = Path("artifacts") / "indexes" / "bm25",
+    relation_graph_dir: Annotated[
+        Path | None,
+        typer.Option("--relation-graph-dir", help="文書関係グラフの保存先。"),
+    ] = None,
     model_dir: Annotated[
         Path,
         typer.Option("--model-dir", help="ローカル埋め込みモデル。"),
@@ -1139,6 +1281,34 @@ def hybrid_search(
     rrf_k: Annotated[int, typer.Option("--rrf-k")] = 60,
     device: Annotated[str, typer.Option("--device")] = "auto",
     model_dtype: Annotated[str, typer.Option("--model-dtype")] = "auto",
+    rerank: Annotated[
+        bool,
+        typer.Option("--rerank/--no-rerank", help="Cross-Encoder再ランキングを適用する。"),
+    ] = False,
+    reranker_model_dir: Annotated[
+        Path,
+        typer.Option("--reranker-model-dir", help="ローカルCross-Encoderモデル。"),
+    ] = Path("artifacts") / "models" / "rerankers" / "bge-reranker-v2-m3",
+    reranker_device: Annotated[
+        str,
+        typer.Option("--reranker-device", help="Cross-Encoderのcpu/gpu/auto。"),
+    ] = "cpu",
+    reranker_model_dtype: Annotated[
+        str,
+        typer.Option("--reranker-model-dtype", help="Cross-Encoderのモデルdtype。"),
+    ] = "auto",
+    reranker_batch_size: Annotated[
+        int,
+        typer.Option("--reranker-batch-size", help="Cross-Encoder推論batch size。"),
+    ] = DEFAULT_RERANKER_BATCH_SIZE,
+    reranker_max_length: Annotated[
+        int,
+        typer.Option("--reranker-max-length", help="Cross-Encoder最大token長。"),
+    ] = DEFAULT_RERANKER_MAX_LENGTH,
+    rerank_candidate_multiplier: Annotated[
+        int,
+        typer.Option("--rerank-candidate-multiplier", help="最終件数に対する再採点候補倍率。"),
+    ] = DEFAULT_RERANK_CANDIDATE_MULTIPLIER,
     preview_chars: Annotated[int, typer.Option("--preview-chars")] = 300,
     output: Annotated[Path | None, typer.Option("--output")] = None,
 ) -> None:
@@ -1148,9 +1318,13 @@ def hybrid_search(
             raise ValueError("preview_charsは0以上である必要があります。")
         loaded_dense_index = load_dense_index(dense_index_dir)
         loaded_bm25_index = load_bm25_index(bm25_index_dir)
-        _hybrid_index_source_sha256(
+        source_sha256 = _hybrid_index_source_sha256(
             loaded_dense_index.manifest,
             loaded_bm25_index.manifest,
+        )
+        relation_graph, evidence_graph = _load_optional_relation_graphs(
+            relation_graph_dir,
+            expected_source_sha256=source_sha256,
         )
         embedding_model = SentenceTransformerDenseEmbeddingModel(
             EmbeddingModelOptions(
@@ -1160,22 +1334,38 @@ def hybrid_search(
                 local_files_only=True,
             )
         )
-        retriever = HybridRetriever(
+        candidate_retriever = HybridRetriever(
             DenseRetriever(loaded_dense_index, embedding_model),
             Bm25Retriever(
                 loaded_bm25_index,
                 candidate_multiplier=candidate_multiplier,
                 rrf_k=rrf_k,
             ),
+            source_records=loaded_bm25_index.records,
+            relation_graph=relation_graph,
+            evidence_graph=evidence_graph,
             candidate_multiplier=candidate_multiplier,
             rrf_k=rrf_k,
         )
+        retriever: Retriever = candidate_retriever
+        if rerank:
+            retriever = _create_reranking_retriever(
+                candidate_retriever,
+                model_dir=reranker_model_dir,
+                device=reranker_device,
+                model_dtype=reranker_model_dtype,
+                batch_size=reranker_batch_size,
+                max_length=reranker_max_length,
+                candidate_multiplier=rerank_candidate_multiplier,
+            )
         search_results = retriever.search(query, top_k=top_k)
         if output is not None:
             save_search_results(output, query=query, top_k=top_k, results=search_results)
     except (
         DenseIndexError,
+        RelationGraphError,
         RetrievalIndexError,
+        RerankingError,
         SearchInputError,
         ValueError,
         FileNotFoundError,
@@ -1184,6 +1374,7 @@ def hybrid_search(
         raise typer.Exit(code=2) from error
 
     typer.echo(f"検索語: {query}")
+    typer.echo(f"再ランキング: {'有効' if rerank else '無効'}")
     typer.echo(f"取得件数: {len(search_results)}")
     typer.echo("")
     for result in search_results:
@@ -1288,7 +1479,8 @@ def _preview_text(text: str, preview_chars: int) -> str:
 def answer(
     query: Annotated[str, typer.Option("--query", help="回答する質問。")],
     retriever_name: Annotated[
-        str, typer.Option("--retriever", help="使用する検索器。bm25/dense/hybrid。")
+        str,
+        typer.Option("--retriever", help="使用する検索器。bm25/dense/hybrid/hybrid-rerank。"),
     ] = "dense",
     index_dir: Annotated[
         Path, typer.Option("--index-dir", help="検索インデックスの保存先。")
@@ -1297,6 +1489,10 @@ def answer(
         Path,
         typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
     ] = Path("artifacts") / "indexes" / "bm25",
+    relation_graph_dir: Annotated[
+        Path | None,
+        typer.Option("--relation-graph-dir", help="hybrid用文書関係グラフ。"),
+    ] = None,
     embedding_model_dir: Annotated[
         Path, typer.Option("--embedding-model-dir", help="Dense検索用モデル。")
     ] = Path("artifacts") / "models" / "embeddings" / "bge-m3",
@@ -1318,12 +1514,33 @@ def answer(
         typer.Option("--hybrid-candidate-multiplier"),
     ] = 5,
     hybrid_rrf_k: Annotated[int, typer.Option("--hybrid-rrf-k")] = 60,
+    reranker_model_dir: Annotated[
+        Path, typer.Option("--reranker-model-dir", help="hybrid-rerank用モデル。")
+    ] = Path("artifacts") / "models" / "rerankers" / "bge-reranker-v2-m3",
+    reranker_device: Annotated[str, typer.Option("--reranker-device")] = "cpu",
+    reranker_model_dtype: Annotated[str, typer.Option("--reranker-model-dtype")] = "auto",
+    reranker_batch_size: Annotated[int, typer.Option("--reranker-batch-size")] = (
+        DEFAULT_RERANKER_BATCH_SIZE
+    ),
+    reranker_max_length: Annotated[int, typer.Option("--reranker-max-length")] = (
+        DEFAULT_RERANKER_MAX_LENGTH
+    ),
+    rerank_candidate_multiplier: Annotated[
+        int, typer.Option("--rerank-candidate-multiplier")
+    ] = DEFAULT_RERANK_CANDIDATE_MULTIPLIER,
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
     max_tokens: Annotated[int, typer.Option("--max-tokens")] = 512,
     timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 120.0,
     allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
+    evidence_completeness_threshold: Annotated[
+        float,
+        typer.Option(
+            "--evidence-completeness-threshold",
+            help="具体回答を採用する根拠完全性の下限。0で抑制を無効化する。",
+        ),
+    ] = 0.0,
     output: Annotated[Path, typer.Option("--output", help="回答JSONの保存先。")] = Path("artifacts")
     / "answers"
     / "answer.json",
@@ -1334,6 +1551,7 @@ def answer(
             retriever_name=retriever_name,
             index_dir=index_dir,
             bm25_index_dir=bm25_index_dir,
+            relation_graph_dir=relation_graph_dir,
             embedding_model_dir=embedding_model_dir,
             embedding_device=embedding_device,
             llm_tokenizer_dir=llm_tokenizer_dir,
@@ -1343,6 +1561,13 @@ def answer(
             allow_remote_llm=allow_remote_llm,
             hybrid_candidate_multiplier=hybrid_candidate_multiplier,
             hybrid_rrf_k=hybrid_rrf_k,
+            reranker_model_dir=reranker_model_dir,
+            reranker_device=reranker_device,
+            reranker_model_dtype=reranker_model_dtype,
+            reranker_batch_size=reranker_batch_size,
+            reranker_max_length=reranker_max_length,
+            rerank_candidate_multiplier=rerank_candidate_multiplier,
+            evidence_completeness_threshold=evidence_completeness_threshold,
         )
         rag_answer = service.answer(
             query,
@@ -1358,6 +1583,7 @@ def answer(
     except (
         DenseIndexError,
         RetrievalIndexError,
+        RerankingError,
         SearchInputError,
         GenerationClientError,
         ValueError,
@@ -1369,6 +1595,8 @@ def answer(
     typer.echo(f"Retriever: {rag_answer.retriever_name}")
     typer.echo(f"回答: {rag_answer.answer or '(生成失敗)'}")
     typer.echo(f"信頼度: {rag_answer.evidence_assessment.confidence_level}")
+    if rag_answer.evidence_assessment.completeness_score is not None:
+        typer.echo(f"根拠完全性: {rag_answer.evidence_assessment.completeness_score:.3f}")
     if rag_answer.answer_verification is not None:
         typer.echo(f"追加検証: {rag_answer.answer_verification.verdict or '失敗'}")
     typer.echo("引用:")
@@ -1394,6 +1622,10 @@ def evaluate_rag(
         Path,
         typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
     ] = Path("artifacts") / "indexes" / "bm25",
+    relation_graph_dir: Annotated[
+        Path | None,
+        typer.Option("--relation-graph-dir", help="hybrid用文書関係グラフ。"),
+    ] = None,
     embedding_model_dir: Annotated[Path, typer.Option("--embedding-model-dir")] = Path("artifacts")
     / "models"
     / "embeddings"
@@ -1415,12 +1647,30 @@ def evaluate_rag(
         typer.Option("--hybrid-candidate-multiplier"),
     ] = 5,
     hybrid_rrf_k: Annotated[int, typer.Option("--hybrid-rrf-k")] = 60,
+    reranker_model_dir: Annotated[
+        Path, typer.Option("--reranker-model-dir", help="hybrid-rerank用モデル。")
+    ] = Path("artifacts") / "models" / "rerankers" / "bge-reranker-v2-m3",
+    reranker_device: Annotated[str, typer.Option("--reranker-device")] = "cpu",
+    reranker_model_dtype: Annotated[str, typer.Option("--reranker-model-dtype")] = "auto",
+    reranker_batch_size: Annotated[int, typer.Option("--reranker-batch-size")] = (
+        DEFAULT_RERANKER_BATCH_SIZE
+    ),
+    reranker_max_length: Annotated[int, typer.Option("--reranker-max-length")] = (
+        DEFAULT_RERANKER_MAX_LENGTH
+    ),
+    rerank_candidate_multiplier: Annotated[
+        int, typer.Option("--rerank-candidate-multiplier")
+    ] = DEFAULT_RERANK_CANDIDATE_MULTIPLIER,
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
     max_tokens: Annotated[int, typer.Option("--max-tokens")] = 512,
     timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 120.0,
     allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
+    evidence_completeness_threshold: Annotated[
+        float,
+        typer.Option("--evidence-completeness-threshold"),
+    ] = 0.0,
     overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
 ) -> None:
     """質問を順番にRAG回答し、目視評価成果物を保存する。"""
@@ -1429,6 +1679,7 @@ def evaluate_rag(
             retriever_name=retriever_name,
             index_dir=index_dir,
             bm25_index_dir=bm25_index_dir,
+            relation_graph_dir=relation_graph_dir,
             embedding_model_dir=embedding_model_dir,
             embedding_device=embedding_device,
             llm_tokenizer_dir=llm_tokenizer_dir,
@@ -1438,6 +1689,13 @@ def evaluate_rag(
             allow_remote_llm=allow_remote_llm,
             hybrid_candidate_multiplier=hybrid_candidate_multiplier,
             hybrid_rrf_k=hybrid_rrf_k,
+            reranker_model_dir=reranker_model_dir,
+            reranker_device=reranker_device,
+            reranker_model_dtype=reranker_model_dtype,
+            reranker_batch_size=reranker_batch_size,
+            reranker_max_length=reranker_max_length,
+            rerank_candidate_multiplier=rerank_candidate_multiplier,
+            evidence_completeness_threshold=evidence_completeness_threshold,
         )
         health = client.health_check()
         if not health.is_healthy:
@@ -1458,7 +1716,20 @@ def evaluate_rag(
                 "retriever": retriever_name.lower(),
                 "index_dir": index_dir.as_posix(),
                 "bm25_index_dir": (
-                    bm25_index_dir.as_posix() if retriever_name.lower() == "hybrid" else None
+                    bm25_index_dir.as_posix()
+                    if retriever_name.lower() in {"hybrid", "hybrid-rerank"}
+                    else None
+                ),
+                "relation_graph_dir": (
+                    relation_graph_dir.as_posix()
+                    if relation_graph_dir is not None
+                    and retriever_name.lower() in {"hybrid", "hybrid-rerank"}
+                    else None
+                ),
+                "reranker_model_dir": (
+                    reranker_model_dir.as_posix()
+                    if retriever_name.lower() == "hybrid-rerank"
+                    else None
                 ),
                 "llm_model": llm_model,
                 "llm_base_url": llm_base_url,
@@ -1466,16 +1737,23 @@ def evaluate_rag(
                 "prompt_id": prompt_builder.prompt_id,
                 "prompt_sha256": prompt_builder.prompt_sha256,
                 "evidence_confidence_policy": EVIDENCE_CONFIDENCE_POLICY_ID,
+                "evidence_completeness_policy": EVIDENCE_COMPLETENESS_POLICY_ID,
                 "answer_verifier_prompt_id": ANSWER_VERIFIER_PROMPT_ID,
                 "answer_verifier_prompt_sha256": RagAnswerVerifier().prompt_sha256,
                 "parameters": {
                     "top_k": top_k,
                     "hybrid_candidate_multiplier": hybrid_candidate_multiplier,
                     "hybrid_rrf_k": hybrid_rrf_k,
+                    "reranker_device": reranker_device,
+                    "reranker_model_dtype": reranker_model_dtype,
+                    "reranker_batch_size": reranker_batch_size,
+                    "reranker_max_length": reranker_max_length,
+                    "rerank_candidate_multiplier": rerank_candidate_multiplier,
                     "max_contexts": max_contexts,
                     "max_contexts_per_document": max_contexts_per_document,
                     "context_token_budget": context_token_budget,
                     "max_tokens": max_tokens,
+                    "evidence_completeness_threshold": evidence_completeness_threshold,
                     "temperature": 0.0,
                     "top_p": 1.0,
                     "seed": 42,
@@ -1486,6 +1764,7 @@ def evaluate_rag(
     except (
         DenseIndexError,
         RetrievalIndexError,
+        RerankingError,
         SearchEvaluationInputError,
         GenerationClientError,
         ValueError,
@@ -1507,6 +1786,166 @@ def evaluate_rag(
     typer.echo(f"出力先: {output_dir.resolve()}")
 
 
+@app.command("evaluate-submission")
+def evaluate_submission(
+    references: Annotated[
+        Path,
+        typer.Option("--references", help="index・question・answer列を持つvalid正解CSV。"),
+    ],
+    predictions: Annotated[
+        Path,
+        typer.Option("--predictions", help="評価するヘッダーなし提出CSV。"),
+    ],
+    answers_jsonl: Annotated[
+        Path | None,
+        typer.Option("--answers-jsonl", help="submitが生成した監査answers.jsonl。"),
+    ] = None,
+    chunks: Annotated[
+        Path | None,
+        typer.Option("--chunks", help="前後関係を診断する検索用chunks.jsonl。"),
+    ] = None,
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="評価成果物の保存先。"),
+    ] = Path("artifacts") / "evaluation" / "submission-valid",
+    overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
+    threshold_step: Annotated[
+        float,
+        typer.Option(
+            "--threshold-step",
+            help="根拠完全性の閾値探索間隔。",
+        ),
+    ] = 0.05,
+) -> None:
+    """生成済み提出回答をvalid正解と照合し、決定的な代理評価を保存する。"""
+    try:
+        reference_answers = load_reference_answers(references)
+        prediction_answers = load_prediction_answers(predictions)
+        audits = None if answers_jsonl is None else load_submission_audits(answers_jsonl)
+        if chunks is not None and audits is None:
+            raise AnswerEvaluationInputError(
+                "--chunksを使用する場合は--answers-jsonlも指定してください。"
+            )
+        evaluation_result = AnswerEvaluationService().evaluate(
+            reference_answers,
+            prediction_answers,
+            audits=audits,
+            reference_file_sha256=calculate_evaluation_file_sha256(references),
+            predictions_file_sha256=calculate_evaluation_file_sha256(predictions),
+            answers_jsonl_sha256=(
+                None if answers_jsonl is None else calculate_evaluation_file_sha256(answers_jsonl)
+            ),
+        )
+        chunk_diagnostics = (
+            None
+            if chunks is None or audits is None
+            else ChunkDiagnosticService().diagnose(audits, chunks)
+        )
+        generalization_result = (
+            None
+            if audits is None
+            else GeneralizationEvaluationService(threshold_step=threshold_step).evaluate(
+                evaluation_result,
+                audits,
+            )
+        )
+        save_answer_evaluation(
+            evaluation_result,
+            output_dir,
+            overwrite=overwrite,
+            chunk_diagnostics=chunk_diagnostics,
+            generalization=generalization_result,
+        )
+    except (AnswerEvaluationInputError, FileExistsError, OSError, ValueError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    summary = evaluation_result.summary
+    typer.echo("提出回答評価を完了しました")
+    typer.echo("")
+    typer.echo(f"質問数: {summary.question_count}")
+    typer.echo(f"完全一致: {summary.exact_count}")
+    typer.echo(f"部分一致: {summary.partial_count}")
+    typer.echo(f"Missing: {summary.missing_count}")
+    typer.echo(f"不一致: {summary.mismatch_count}")
+    typer.echo(f"具体回答率: {summary.coverage:.2%}")
+    typer.echo(f"具体回答中の完全一致率: {summary.exact_precision:.2%}")
+    typer.echo(f"high完全一致率: {summary.high_confidence_exact_precision:.2%}")
+    typer.echo(f"根拠取得済みで未正解: {summary.reference_fully_in_context_non_exact_count}")
+    typer.echo(f"厳格代理スコア: {summary.strict_proxy_score:.6f}")
+    typer.echo(f"楽観代理スコア: {summary.optimistic_proxy_score:.6f}")
+    if chunk_diagnostics is not None:
+        typer.echo(
+            "チャンク診断: "
+            f"{chunk_diagnostics.summary.chunks_found}/"
+            f"{chunk_diagnostics.summary.selected_context_count}件照合"
+        )
+    if generalization_result is not None:
+        generalization_summary = generalization_result.summary
+        typer.echo(f"推奨根拠完全性閾値: {generalization_summary.recommended_threshold:.3f}")
+        typer.echo(
+            "組織ホールドアウト厳格代理スコア: "
+            f"{generalization_summary.mean_holdout_strict_proxy_score:.6f}"
+        )
+    typer.echo("")
+    typer.echo(f"出力先: {output_dir.resolve()}")
+
+
+@app.command("audit-corpus-coverage")
+def audit_corpus_coverage(
+    references: Annotated[
+        Path,
+        typer.Option("--references", help="index・question・answerを持つvalid正解CSV。"),
+    ],
+    documents: Annotated[
+        Path,
+        typer.Option("--documents", help="監査するdocuments.jsonl。"),
+    ],
+    chunks: Annotated[
+        Path,
+        typer.Option("--chunks", help="監査するchunks.jsonl。"),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="正解根拠保存監査の出力先。"),
+    ] = Path("artifacts") / "evaluation" / "corpus-coverage",
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="既存の監査成果物を置き換える。"),
+    ] = False,
+) -> None:
+    """正解根拠が抽出・チャンク成果物へ保存された範囲を監査する。"""
+    try:
+        reference_answers = load_reference_answers(references)
+        result = CorpusCoverageService().audit(
+            reference_answers,
+            documents_path=documents,
+            chunks_path=chunks,
+            references_path=references,
+        )
+        save_corpus_coverage_result(result, output_dir, overwrite=overwrite)
+    except (AnswerEvaluationInputError, FileExistsError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+
+    summary = result.summary
+    typer.echo("コーパス正解根拠監査を完了しました")
+    typer.echo(f"質問数: {summary.question_count}")
+    typer.echo(f"単一チャンクに直接保存: {summary.direct_chunk_count}")
+    typer.echo(f"同一原本内に分散保存: {summary.same_document_count}")
+    typer.echo(f"複数原本に分散保存: {summary.distributed_documents_count}")
+    typer.echo(f"一部だけ保存: {summary.partial_evidence_count}")
+    typer.echo(f"決定的な導出が必要: {summary.derivation_required_count}")
+    typer.echo(f"視覚関係の抽出が必要: {summary.visual_relation_required_count}")
+    typer.echo(f"正解表現を未検出: {summary.not_found_count}")
+    typer.echo(f"質問と原本パスが一致する直接根拠: {summary.source_aligned_direct_count}")
+    typer.echo("")
+    typer.echo(f"出力先: {output_dir.resolve()}")
+    typer.echo("  summary.json")
+    typer.echo("  question_coverage.jsonl")
+    typer.echo("  report.md")
+
+
 @app.command()
 def submit(
     questions: Annotated[
@@ -1515,7 +1954,7 @@ def submit(
     ],
     retriever_name: Annotated[
         str,
-        typer.Option("--retriever", help="使用する検索器。bm25/dense/hybrid。"),
+        typer.Option("--retriever", help="使用する検索器。bm25/dense/hybrid/hybrid-rerank。"),
     ] = "dense",
     index_dir: Annotated[
         Path,
@@ -1525,6 +1964,10 @@ def submit(
         Path,
         typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
     ] = Path("artifacts") / "indexes" / "bm25",
+    relation_graph_dir: Annotated[
+        Path | None,
+        typer.Option("--relation-graph-dir", help="hybrid用文書関係グラフ。"),
+    ] = None,
     embedding_model_dir: Annotated[
         Path,
         typer.Option("--embedding-model-dir", help="Dense検索用モデル。"),
@@ -1563,6 +2006,20 @@ def submit(
         typer.Option("--hybrid-candidate-multiplier"),
     ] = 5,
     hybrid_rrf_k: Annotated[int, typer.Option("--hybrid-rrf-k")] = 60,
+    reranker_model_dir: Annotated[
+        Path, typer.Option("--reranker-model-dir", help="hybrid-rerank用モデル。")
+    ] = Path("artifacts") / "models" / "rerankers" / "bge-reranker-v2-m3",
+    reranker_device: Annotated[str, typer.Option("--reranker-device")] = "cpu",
+    reranker_model_dtype: Annotated[str, typer.Option("--reranker-model-dtype")] = "auto",
+    reranker_batch_size: Annotated[int, typer.Option("--reranker-batch-size")] = (
+        DEFAULT_RERANKER_BATCH_SIZE
+    ),
+    reranker_max_length: Annotated[int, typer.Option("--reranker-max-length")] = (
+        DEFAULT_RERANKER_MAX_LENGTH
+    ),
+    rerank_candidate_multiplier: Annotated[
+        int, typer.Option("--rerank-candidate-multiplier")
+    ] = DEFAULT_RERANK_CANDIDATE_MULTIPLIER,
     max_contexts: Annotated[int, typer.Option("--max-contexts")] = 6,
     max_contexts_per_document: Annotated[int, typer.Option("--max-contexts-per-document")] = 3,
     context_token_budget: Annotated[int, typer.Option("--context-token-budget")] = 2800,
@@ -1573,6 +2030,10 @@ def submit(
     ] = 1000,
     timeout_seconds: Annotated[float, typer.Option("--timeout-seconds")] = 180.0,
     allow_remote_llm: Annotated[bool, typer.Option("--allow-remote-llm")] = False,
+    evidence_completeness_threshold: Annotated[
+        float,
+        typer.Option("--evidence-completeness-threshold"),
+    ] = 0.0,
     overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
 ) -> None:
     """質問CSVへ一括回答し、コンペ提出CSVとzipを生成する。"""
@@ -1589,6 +2050,7 @@ def submit(
             retriever_name=retriever_name,
             index_dir=index_dir,
             bm25_index_dir=bm25_index_dir,
+            relation_graph_dir=relation_graph_dir,
             embedding_model_dir=embedding_model_dir,
             embedding_device=embedding_device,
             llm_tokenizer_dir=llm_tokenizer_dir,
@@ -1600,6 +2062,13 @@ def submit(
             token_counter=token_counter,
             hybrid_candidate_multiplier=hybrid_candidate_multiplier,
             hybrid_rrf_k=hybrid_rrf_k,
+            reranker_model_dir=reranker_model_dir,
+            reranker_device=reranker_device,
+            reranker_model_dtype=reranker_model_dtype,
+            reranker_batch_size=reranker_batch_size,
+            reranker_max_length=reranker_max_length,
+            rerank_candidate_multiplier=rerank_candidate_multiplier,
+            evidence_completeness_threshold=evidence_completeness_threshold,
         )
         health = client.health_check()
         if not health.is_healthy:
@@ -1634,13 +2103,27 @@ def submit(
                 "retriever": normalized_retriever,
                 "index_dir": index_dir.as_posix(),
                 "bm25_index_dir": (
-                    bm25_index_dir.as_posix() if normalized_retriever == "hybrid" else None
+                    bm25_index_dir.as_posix()
+                    if normalized_retriever in {"hybrid", "hybrid-rerank"}
+                    else None
+                ),
+                "relation_graph_dir": (
+                    relation_graph_dir.as_posix()
+                    if relation_graph_dir is not None
+                    and normalized_retriever in {"hybrid", "hybrid-rerank"}
+                    else None
+                ),
+                "reranker_model_dir": (
+                    reranker_model_dir.as_posix()
+                    if normalized_retriever == "hybrid-rerank"
+                    else None
                 ),
                 "llm_model": llm_model,
                 "llm_base_url": llm_base_url,
                 "prompt_id": prompt_builder.prompt_id,
                 "prompt_sha256": prompt_builder.prompt_sha256,
                 "evidence_confidence_policy": EVIDENCE_CONFIDENCE_POLICY_ID,
+                "evidence_completeness_policy": EVIDENCE_COMPLETENESS_POLICY_ID,
                 "answer_verifier_prompt_id": ANSWER_VERIFIER_PROMPT_ID,
                 "answer_verifier_prompt_sha256": RagAnswerVerifier().prompt_sha256,
                 "answer_token_upper_bound": "llm-tokenizer",
@@ -1648,11 +2131,17 @@ def submit(
                     "top_k": top_k,
                     "hybrid_candidate_multiplier": hybrid_candidate_multiplier,
                     "hybrid_rrf_k": hybrid_rrf_k,
+                    "reranker_device": reranker_device,
+                    "reranker_model_dtype": reranker_model_dtype,
+                    "reranker_batch_size": reranker_batch_size,
+                    "reranker_max_length": reranker_max_length,
+                    "rerank_candidate_multiplier": rerank_candidate_multiplier,
                     "max_contexts": max_contexts,
                     "max_contexts_per_document": max_contexts_per_document,
                     "context_token_budget": context_token_budget,
                     "max_tokens": max_tokens,
                     "max_answer_tokens": max_answer_tokens,
+                    "evidence_completeness_threshold": evidence_completeness_threshold,
                     "temperature": 0.0,
                     "top_p": 1.0,
                     "seed": 42,
@@ -1662,6 +2151,7 @@ def submit(
     except (
         DenseIndexError,
         RetrievalIndexError,
+        RerankingError,
         SubmissionInputError,
         SubmissionOutputError,
         GenerationClientError,
@@ -1707,6 +2197,7 @@ def _create_rag_runtime(
     retriever_name: str,
     index_dir: Path,
     bm25_index_dir: Path,
+    relation_graph_dir: Path | None,
     embedding_model_dir: Path,
     embedding_device: str,
     llm_tokenizer_dir: Path,
@@ -1716,6 +2207,13 @@ def _create_rag_runtime(
     allow_remote_llm: bool,
     hybrid_candidate_multiplier: int,
     hybrid_rrf_k: int,
+    reranker_model_dir: Path,
+    reranker_device: str,
+    reranker_model_dtype: str,
+    reranker_batch_size: int,
+    reranker_max_length: int,
+    rerank_candidate_multiplier: int,
+    evidence_completeness_threshold: float = 0.0,
     prompt_builder: RagPromptBuilder | None = None,
     token_counter: TokenCounter | None = None,
 ) -> tuple[RagAnswerService, OpenAiCompatibleGenerationClient]:
@@ -1726,7 +2224,7 @@ def _create_rag_runtime(
             candidate_multiplier=hybrid_candidate_multiplier,
             rrf_k=hybrid_rrf_k,
         )
-    elif normalized_retriever in {"dense", "hybrid"}:
+    elif normalized_retriever in {"dense", "hybrid", "hybrid-rerank"}:
         embedding_model = SentenceTransformerDenseEmbeddingModel(
             EmbeddingModelOptions(
                 model_dir=embedding_model_dir,
@@ -1741,22 +2239,44 @@ def _create_rag_runtime(
             retriever = dense_retriever
         else:
             loaded_bm25_index = load_bm25_index(bm25_index_dir)
-            _hybrid_index_source_sha256(
+            source_sha256 = _hybrid_index_source_sha256(
                 loaded_dense_index.manifest,
                 loaded_bm25_index.manifest,
             )
-            retriever = HybridRetriever(
+            relation_graph, evidence_graph = _load_optional_relation_graphs(
+                relation_graph_dir,
+                expected_source_sha256=source_sha256,
+            )
+            hybrid_retriever = HybridRetriever(
                 dense_retriever,
                 Bm25Retriever(
                     loaded_bm25_index,
                     candidate_multiplier=hybrid_candidate_multiplier,
                     rrf_k=hybrid_rrf_k,
                 ),
+                source_records=loaded_bm25_index.records,
+                relation_graph=relation_graph,
+                evidence_graph=evidence_graph,
                 candidate_multiplier=hybrid_candidate_multiplier,
                 rrf_k=hybrid_rrf_k,
             )
+            retriever = (
+                _create_reranking_retriever(
+                    hybrid_retriever,
+                    model_dir=reranker_model_dir,
+                    device=reranker_device,
+                    model_dtype=reranker_model_dtype,
+                    batch_size=reranker_batch_size,
+                    max_length=reranker_max_length,
+                    candidate_multiplier=rerank_candidate_multiplier,
+                )
+                if normalized_retriever == "hybrid-rerank"
+                else hybrid_retriever
+            )
     else:
-        raise ValueError("retrieverはbm25、dense、hybridのいずれかを指定してください。")
+        raise ValueError(
+            "retrieverはbm25、dense、hybrid、hybrid-rerankのいずれかを指定してください。"
+        )
     generation_client = OpenAiCompatibleGenerationClient(
         base_url=llm_base_url,
         model=llm_model,
@@ -1775,8 +2295,36 @@ def _create_rag_runtime(
             generation_client=generation_client,
             citation_validator=CitationValidator(),
             generation_model=llm_model,
+            evidence_completeness_threshold=evidence_completeness_threshold,
         ),
         generation_client,
+    )
+
+
+def _create_reranking_retriever(
+    candidate_retriever: Retriever,
+    *,
+    model_dir: Path,
+    device: str,
+    model_dtype: str,
+    batch_size: int,
+    max_length: int,
+    candidate_multiplier: int,
+) -> RerankingRetriever:
+    """ローカルCross-Encoderを1回ロードして候補生成器へ接続する。"""
+    model = SentenceTransformerCrossEncoderModel(
+        RerankerModelOptions(
+            model_dir=model_dir,
+            requested_device=device,
+            requested_dtype=model_dtype,
+            max_length=max_length,
+            local_files_only=True,
+        )
+    )
+    return RerankingRetriever(
+        candidate_retriever,
+        CrossEncoderReranker(model, batch_size=batch_size),
+        candidate_multiplier=candidate_multiplier,
     )
 
 
@@ -1794,9 +2342,13 @@ def evaluate_search(
         Path,
         typer.Option("--bm25-index-dir", help="hybrid用BM25インデックス。"),
     ] = Path("artifacts") / "indexes" / "bm25",
+    relation_graph_dir: Annotated[
+        Path | None,
+        typer.Option("--relation-graph-dir", help="hybrid用文書関係グラフ。"),
+    ] = None,
     retriever: Annotated[
         str,
-        typer.Option("--retriever", help="評価する検索器。bm25/dense/hybrid。"),
+        typer.Option("--retriever", help="評価する検索器。bm25/dense/hybrid/hybrid-rerank。"),
     ] = "bm25",
     model_dir: Annotated[
         Path,
@@ -1826,6 +2378,20 @@ def evaluate_search(
         int,
         typer.Option("--rrf-k", help="RRFの順位緩和パラメータ。"),
     ] = 60,
+    reranker_model_dir: Annotated[
+        Path, typer.Option("--reranker-model-dir", help="hybrid-rerank用モデル。")
+    ] = Path("artifacts") / "models" / "rerankers" / "bge-reranker-v2-m3",
+    reranker_device: Annotated[str, typer.Option("--reranker-device")] = "cpu",
+    reranker_model_dtype: Annotated[str, typer.Option("--reranker-model-dtype")] = "auto",
+    reranker_batch_size: Annotated[int, typer.Option("--reranker-batch-size")] = (
+        DEFAULT_RERANKER_BATCH_SIZE
+    ),
+    reranker_max_length: Annotated[int, typer.Option("--reranker-max-length")] = (
+        DEFAULT_RERANKER_MAX_LENGTH
+    ),
+    rerank_candidate_multiplier: Annotated[
+        int, typer.Option("--rerank-candidate-multiplier")
+    ] = DEFAULT_RERANK_CANDIDATE_MULTIPLIER,
     preview_chars: Annotated[
         int,
         typer.Option("--preview-chars", help="レビュー用プレビュー文字数。"),
@@ -1868,12 +2434,16 @@ def evaluate_search(
                 )
             )
             search_retriever = DenseRetriever(loaded_dense_index, embedding_model)
-        elif normalized_retriever == "hybrid":
+        elif normalized_retriever in {"hybrid", "hybrid-rerank"}:
             loaded_dense_index = load_dense_index(index_dir)
             loaded_bm25_index = load_bm25_index(bm25_index_dir)
             index_source_sha256 = _hybrid_index_source_sha256(
                 loaded_dense_index.manifest,
                 loaded_bm25_index.manifest,
+            )
+            relation_graph, evidence_graph = _load_optional_relation_graphs(
+                relation_graph_dir,
+                expected_source_sha256=index_source_sha256,
             )
             embedding_model = SentenceTransformerDenseEmbeddingModel(
                 EmbeddingModelOptions(
@@ -1883,18 +2453,36 @@ def evaluate_search(
                     local_files_only=True,
                 )
             )
-            search_retriever = HybridRetriever(
+            hybrid_retriever = HybridRetriever(
                 DenseRetriever(loaded_dense_index, embedding_model),
                 Bm25Retriever(
                     loaded_bm25_index,
                     candidate_multiplier=candidate_multiplier,
                     rrf_k=rrf_k,
                 ),
+                source_records=loaded_bm25_index.records,
+                relation_graph=relation_graph,
+                evidence_graph=evidence_graph,
                 candidate_multiplier=candidate_multiplier,
                 rrf_k=rrf_k,
             )
+            search_retriever = (
+                _create_reranking_retriever(
+                    hybrid_retriever,
+                    model_dir=reranker_model_dir,
+                    device=reranker_device,
+                    model_dtype=reranker_model_dtype,
+                    batch_size=reranker_batch_size,
+                    max_length=reranker_max_length,
+                    candidate_multiplier=rerank_candidate_multiplier,
+                )
+                if normalized_retriever == "hybrid-rerank"
+                else hybrid_retriever
+            )
         else:
-            raise ValueError("--retrieverはbm25、dense、hybridのいずれかを指定してください。")
+            raise ValueError(
+                "--retrieverはbm25、dense、hybrid、hybrid-rerankのいずれかを指定してください。"
+            )
 
         evaluation_result = SearchEvaluationService(search_retriever).evaluate(
             evaluation_queries,
@@ -1911,6 +2499,7 @@ def evaluate_search(
     except (
         RetrievalIndexError,
         DenseIndexError,
+        RerankingError,
         SearchEvaluationInputError,
         SearchInputError,
         ValueError,
@@ -1991,6 +2580,30 @@ def _dense_index_source_sha256(manifest: Mapping[str, object]) -> str:
     if not isinstance(value, str):
         raise ValueError("manifest.source.chunks_sha256が文字列ではありません。")
     return value
+
+
+def _load_optional_relation_graphs(
+    relation_graph_dir: Path | None,
+    *,
+    expected_source_sha256: str,
+) -> tuple[DocumentRelationGraph | None, EvidenceGraph | None]:
+    """旧成果物との互換性を保ち、存在する場合だけ型付きグラフを追加読込する。"""
+    if relation_graph_dir is None:
+        return None, None
+    relation_graph = load_document_relation_graph(
+        relation_graph_dir,
+        expected_source_sha256=expected_source_sha256,
+    )
+    evidence_dir = relation_graph_dir / "evidence"
+    evidence_graph = (
+        load_evidence_graph(
+            evidence_dir,
+            expected_source_sha256=expected_source_sha256,
+        )
+        if evidence_dir.is_dir()
+        else None
+    )
+    return relation_graph, evidence_graph
 
 
 def _hybrid_index_source_sha256(

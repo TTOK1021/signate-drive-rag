@@ -22,6 +22,8 @@ CONTEXT_KEYS = (
     "range",
     "table_name",
     "header",
+    "styled_text",
+    "styled_cells",
     "unit_type",
     "parser_name",
     "suffix",
@@ -113,7 +115,30 @@ def _metadata_value(value: JsonValue | None) -> str | None:
         return str(value)
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
         return " > ".join(str(item) for item in value)
+    if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+        return _style_metadata_value(value)
     return None
+
+
+def _style_metadata_value(value: list[JsonValue]) -> str | None:
+    keys = (
+        "coordinate",
+        "text",
+        "value",
+        "font_color",
+        "font_color_name",
+        "fill_color",
+        "highlight_color",
+        "highlight_color_name",
+    )
+    parts: list[str] = []
+    for item in value[:20]:
+        if not isinstance(item, dict):
+            continue
+        values = [str(item[key]) for key in keys if item.get(key) not in (None, "")]
+        if values:
+            parts.append(" ".join(values))
+    return " ".join(parts) or None
 
 
 def _normalize_text(text: str) -> str:

@@ -6,6 +6,8 @@ from typing import Any
 import bm25s  # type: ignore[import-untyped]
 
 from signate_drive_rag.chunking.models import RetrievalChunk
+from signate_drive_rag.domain.extracted_document import JsonValue
+from signate_drive_rag.retrieval.index_policy import select_search_index_chunks
 from signate_drive_rag.retrieval.models import (
     CONTENT_NGRAM_CHANNEL,
     CONTENT_WORD_CHANNEL,
@@ -38,7 +40,8 @@ def build_bm25_index(
     ngram_max: int = 3,
 ) -> BuiltBm25Index:
     """検索用チャンクから3チャネルのBM25インデックスを構築する。"""
-    records = _build_records(chunks)
+    selection = select_search_index_chunks(chunks)
+    records = _build_records(selection.chunks)
     word_tokenizer = WordTokenizer()
     ngram_tokenizer = JapaneseNgramTokenizer(ngram_min=ngram_min, ngram_max=ngram_max)
     tokenized_documents = {
@@ -59,6 +62,7 @@ def build_bm25_index(
             record_count=len(records),
             ngram_min=ngram_min,
             ngram_max=ngram_max,
+            index_policy=selection.to_manifest_record(),
         ),
         records=records,
         channel_indexes=channel_indexes,
@@ -103,12 +107,14 @@ def _build_manifest(
     record_count: int,
     ngram_min: int,
     ngram_max: int,
+    index_policy: dict[str, JsonValue],
 ) -> dict[str, Any]:
     """検索設定を再現できるmanifestを構成する。"""
     return {
         "schema_version": SCHEMA_VERSION,
         "source_sha256": source_sha256,
         "record_count": record_count,
+        "index_policy": index_policy,
         "channels": list(SEARCH_CHANNELS),
         "normalization": {
             "unicode": "NFKC",

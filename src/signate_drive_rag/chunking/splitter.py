@@ -34,8 +34,10 @@ def split_text(text: str, *, max_chars: int, overlap_chars: int) -> tuple[TextSe
 
         if split_end >= len(text):
             break
-        next_start = split_end - min(overlap_chars, split_end - start)
-        start = max(next_start, start + 1)
+        # 区切りが開始位置に近い場合も、1文字ずつの再走査にならない進行幅を保証する。
+        minimum_advance = max_chars - overlap_chars
+        next_start = max(split_end - overlap_chars, start + minimum_advance)
+        start = min(next_start, split_end)
 
     return tuple(segments)
 

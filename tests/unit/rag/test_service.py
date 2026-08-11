@@ -1,6 +1,7 @@
 """単発RAG回答サービスのテスト。"""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,7 @@ def make_service(
     client: FakeGenerationClient,
     *,
     retriever_name: str = "bm25",
+    evidence_completeness_threshold: float = 0.0,
 ) -> RagAnswerService:
     """テスト用依存関係を組み立てる。"""
     return RagAnswerService(
@@ -131,6 +133,7 @@ def make_service(
         generation_client=client,
         citation_validator=CitationValidator(),
         generation_model="qwen3-8b-awq",
+        evidence_completeness_threshold=evidence_completeness_threshold,
     )
 
 
@@ -167,6 +170,8 @@ def test_rag_answer_service_returns_grounded_answer(
     assert [message.role for message in client.messages] == ["system", "user"]
     assert "path" not in record
     assert "C:\\" not in output_path.read_text(encoding="utf-8")
+    assert record["answer_contract"]["policy_id"] == ("query_derived_answer_contract_v1")
+    assert record["answer_contract"]["shape"] == "scalar"
     assert not (tmp_path / "answer.json.tmp").exists()
 
 
@@ -261,6 +266,62 @@ def test_rag_answer_service_abstains_from_unverified_computation() -> None:
     assert [issue.issue_type for issue in answer.issues] == ["unverified_reasoning"]
 
 
+def test_rag_answer_service_uses_deterministic_answer_without_llm() -> None:
+    """原本位置付きの決定的回答はLLMで言い換えず、そのまま採用する。"""
+    deterministic_result = replace(
+        make_search_result(),
+        relative_path="資料/metrics.csv",
+        parser_name="deterministic_table",
+        unit_type="structured_query_result",
+        text="対象行数: 2\n四捨五入した整数: 151\n最終回答: 151",
+        metadata={
+            "deterministic_operation": "filtered_average",
+            "deterministic_answer": "151",
+            "source_row_ids": ["資料/metrics.csv#row:2", "資料/metrics.csv#row:3"],
+        },
+    )
+    client = FakeGenerationClient()
+    service = make_service(FakeRetriever((deterministic_result,)), client)
+
+    answer = service.answer(
+        "metrics.csvの金額平均を四捨五入してください",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "151 [S1]"
+    assert answer.citations[0].relative_path == "資料/metrics.csv"
+    assert answer.generation_model == "deterministic"
+    assert answer.evidence_assessment.stage == "deterministic_operation"
+    assert answer.usage.total_tokens == 0
+    assert client.generate_calls == 0
+
+
+def test_rag_answer_service_rejects_verified_answer_that_violates_complete_list() -> None:
+    """検証器がacceptしても、全件列挙を省略した回答は採用しない。"""
+    client = FakeGenerationClient(
+        content="方式A、方式Bなど [S1]",
+        verification_content=(
+            '{"verdict":"accept","answer":"方式A、方式Bなど [S1]","reason":"候補は資料内にある"}'
+        ),
+    )
+    service = make_service(FakeRetriever((make_search_result(),)), client)
+
+    answer = service.answer(
+        "利用できる方式をすべて列挙してください",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "提供された資料からは確認できません"
+    assert answer.evidence_assessment.confidence_level == "low"
+    assert answer.answer_verification is not None
+    assert answer.answer_verification.verdict == "accept"
+    assert [issue.issue_type for issue in answer.issues] == ["answer_contract_violation"]
+
+
 def test_rag_answer_service_rejects_answer_not_supported_by_context() -> None:
     """選択根拠に現れない生成回答を棄権へ置き換え、候補を監査用に残す。"""
     candidate = "担当者は別の人物です [S1]"
@@ -307,6 +368,29 @@ def test_rag_answer_service_uses_revised_medium_confidence_answer() -> None:
     assert answer.answer_verification is not None
     assert answer.answer_verification.verdict == "revise"
     assert [issue.issue_type for issue in answer.issues] == ["answer_revised_by_verifier"]
+
+
+def test_rag_answer_service_abstains_below_evidence_completeness_threshold() -> None:
+    """回答値と質問対象が同じ根拠で結び付かない場合は閾値により棄権する。"""
+    client = FakeGenerationClient()
+    service = make_service(
+        FakeRetriever((make_search_result(),)),
+        client,
+        evidence_completeness_threshold=0.8,
+    )
+
+    answer = service.answer(
+        "支払期限は?",
+        top_k=10,
+        context_config=RagContextConfig(context_token_budget=1000),
+        generation_config=GenerationConfig(),
+    )
+
+    assert answer.answer == "提供された資料からは確認できません"
+    assert answer.evidence_assessment.stage == "evidence_completeness"
+    assert answer.evidence_assessment.completeness_score is not None
+    assert answer.evidence_assessment.completeness_score < 0.8
+    assert "incomplete_evidence" in {issue.issue_type for issue in answer.issues}
 
 
 def test_rag_answer_service_abstains_when_verification_output_is_invalid() -> None:

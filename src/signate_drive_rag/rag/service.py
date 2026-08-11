@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from signate_drive_rag.citation import CitationValidation, CitationValidator
 from signate_drive_rag.generation import (
@@ -12,11 +12,21 @@ from signate_drive_rag.generation import (
     GenerationConfig,
     TokenUsage,
 )
+from signate_drive_rag.rag.answer_contract import (
+    ANSWER_CONTRACT_POLICY_ID,
+    AnswerContract,
+    AnswerContractPlanner,
+    AnswerContractValidator,
+)
 from signate_drive_rag.rag.answer_verifier import (
     AnswerVerificationParseError,
     RagAnswerVerifier,
 )
 from signate_drive_rag.rag.context_builder import RagContextBuilder
+from signate_drive_rag.rag.evidence_completeness import (
+    EvidenceCompletenessEvaluator,
+    EvidenceSource,
+)
 from signate_drive_rag.rag.evidence_confidence import EvidenceConfidenceEvaluator
 from signate_drive_rag.rag.models import (
     RagAnswer,
@@ -59,8 +69,14 @@ class RagAnswerService:
         citation_validator: CitationValidator,
         generation_model: str,
         evidence_confidence_evaluator: EvidenceConfidenceEvaluator | None = None,
+        evidence_completeness_evaluator: EvidenceCompletenessEvaluator | None = None,
+        evidence_completeness_threshold: float = 0.0,
         answer_verifier: RagAnswerVerifier | None = None,
+        answer_contract_planner: AnswerContractPlanner | None = None,
+        answer_contract_validator: AnswerContractValidator | None = None,
     ) -> None:
+        if not 0.0 <= evidence_completeness_threshold <= 1.0:
+            raise ValueError("evidence_completeness_thresholdは0以上1以下が必要です。")
         self._retriever = retriever
         self._retriever_name = retriever_name
         self._context_builder = context_builder
@@ -71,7 +87,13 @@ class RagAnswerService:
         self._evidence_confidence_evaluator = (
             evidence_confidence_evaluator or EvidenceConfidenceEvaluator()
         )
+        self._evidence_completeness_evaluator = (
+            evidence_completeness_evaluator or EvidenceCompletenessEvaluator()
+        )
+        self._evidence_completeness_threshold = evidence_completeness_threshold
         self._answer_verifier = answer_verifier or RagAnswerVerifier()
+        self._answer_contract_planner = answer_contract_planner or AnswerContractPlanner()
+        self._answer_contract_validator = answer_contract_validator or AnswerContractValidator()
 
     def answer(
         self,
@@ -95,11 +117,14 @@ class RagAnswerService:
         context_result = self._context_builder.build(
             search_results,
             config=context_config,
+            query=query,
         )
         context_build_seconds = time.perf_counter() - context_started_at
+        answer_contract = self._answer_contract_planner.plan(query)
         prompt = self._prompt_builder.build(
             query=query,
             context_text=context_result.context_text,
+            answer_contract=answer_contract.to_prompt(),
         )
         if not context_result.contexts:
             issues = []
@@ -133,6 +158,7 @@ class RagAnswerService:
                 generation_succeeded=True,
                 prompt_id=prompt.prompt_id,
                 prompt_sha256=prompt.prompt_sha256,
+                answer_contract=answer_contract,
                 issues=tuple(issues),
                 evidence_assessment=_no_context_assessment(),
                 answer_verification=None,
@@ -159,6 +185,7 @@ class RagAnswerService:
                 generation_succeeded=True,
                 prompt_id=prompt.prompt_id,
                 prompt_sha256=prompt.prompt_sha256,
+                answer_contract=answer_contract,
                 issues=(
                     RagIssue(
                         issue_type=_confidence_issue_type(evidence_assessment),
@@ -166,6 +193,43 @@ class RagAnswerService:
                     ),
                 ),
                 evidence_assessment=evidence_assessment,
+                answer_verification=None,
+            )
+
+        deterministic = _deterministic_answer(context_result.contexts)
+        if deterministic is not None:
+            answer_value, source_id = deterministic
+            answer = f"{answer_value} [{source_id}]"
+            validation = self._citation_validator.validate(
+                answer,
+                available_source_ids={context.source_id for context in context_result.contexts},
+            )
+            deterministic_assessment = RagEvidenceAssessment(
+                is_sufficient=True,
+                confidence_level="high",
+                stage="deterministic_operation",
+                reason="原本位置を保持した決定的処理から回答を確定しました。",
+                required_hints=evidence_assessment.required_hints,
+                matched_hints=evidence_assessment.matched_hints,
+                candidate_answer=answer_value,
+                completeness_score=1.0,
+                completeness_signals=("deterministic",),
+            )
+            return self._answer_result(
+                query=query,
+                answer=answer,
+                context_result=context_result,
+                validation=validation,
+                retrieval_seconds=retrieval_seconds,
+                context_build_seconds=context_build_seconds,
+                generation_seconds=0.0,
+                started_at=started_at,
+                generation_succeeded=True,
+                prompt_id=prompt.prompt_id,
+                prompt_sha256=prompt.prompt_sha256,
+                answer_contract=answer_contract,
+                generation_model="deterministic",
+                evidence_assessment=deterministic_assessment,
                 answer_verification=None,
             )
 
@@ -188,6 +252,7 @@ class RagAnswerService:
                 generation_succeeded=False,
                 prompt_id=prompt.prompt_id,
                 prompt_sha256=prompt.prompt_sha256,
+                answer_contract=answer_contract,
                 issues=(RagIssue(issue_type=issue_type, message=health.detail),),
                 evidence_assessment=evidence_assessment,
                 answer_verification=None,
@@ -212,6 +277,7 @@ class RagAnswerService:
                 generation_succeeded=False,
                 prompt_id=prompt.prompt_id,
                 prompt_sha256=prompt.prompt_sha256,
+                answer_contract=answer_contract,
                 issues=(
                     RagIssue(
                         issue_type=_generation_issue_type(error),
@@ -240,6 +306,7 @@ class RagAnswerService:
                 candidate_answer=generation_result.content,
                 previous_assessment=generated_evidence_assessment,
                 generation_config=generation_config,
+                answer_contract=answer_contract,
             )
             accepted_answer = verification_outcome.answer
             generated_evidence_assessment = verification_outcome.assessment
@@ -249,6 +316,40 @@ class RagAnswerService:
             verification_issues = verification_outcome.issues
         elif generated_evidence_assessment.confidence_level == "low":
             accepted_answer = NO_EVIDENCE_ANSWER
+
+        if generated_evidence_assessment.is_sufficient:
+            completeness = self._evidence_completeness_evaluator.assess(
+                query=query,
+                answer=accepted_answer,
+                sources=tuple(
+                    EvidenceSource(
+                        relative_path=context.relative_path,
+                        text=context.text,
+                        metadata=context.metadata,
+                    )
+                    for context in context_result.contexts
+                ),
+                verification_verdict=(
+                    None if answer_verification is None else answer_verification.verdict
+                ),
+            )
+            generated_evidence_assessment = replace(
+                generated_evidence_assessment,
+                completeness_score=completeness.score,
+                completeness_signals=completeness.signal_names(),
+            )
+            if completeness.score < self._evidence_completeness_threshold:
+                generated_evidence_assessment = replace(
+                    generated_evidence_assessment,
+                    is_sufficient=False,
+                    confidence_level="low",
+                    stage="evidence_completeness",
+                    reason=(
+                        "質問・回答・根拠の完全性スコアが採用閾値を下回りました: "
+                        f"{completeness.score:.3f} < "
+                        f"{self._evidence_completeness_threshold:.3f}"
+                    ),
+                )
 
         if generated_evidence_assessment.is_sufficient:
             validation = self._citation_validator.validate(
@@ -266,6 +367,13 @@ class RagAnswerService:
             for issue in validation.issues
         ]
         issues.extend(verification_issues)
+        if generated_evidence_assessment.stage == "evidence_completeness":
+            issues.append(
+                RagIssue(
+                    issue_type="incomplete_evidence",
+                    message=generated_evidence_assessment.reason,
+                )
+            )
         if "<think>" in generation_result.content.lower():
             issues.append(
                 RagIssue(
@@ -292,6 +400,7 @@ class RagAnswerService:
             generation_succeeded=True,
             prompt_id=prompt.prompt_id,
             prompt_sha256=prompt.prompt_sha256,
+            answer_contract=answer_contract,
             usage=total_usage,
             issues=tuple(issues),
             generation_model=generation_result.model or self._generation_model,
@@ -310,6 +419,7 @@ class RagAnswerService:
         candidate_answer: str,
         previous_assessment: RagEvidenceAssessment,
         generation_config: GenerationConfig,
+        answer_contract: AnswerContract,
     ) -> _VerificationOutcome:
         """中信頼候補だけを追加検証し、失敗時は安全側へ棄権する。"""
         verification_started_at = time.perf_counter()
@@ -325,6 +435,7 @@ class RagAnswerService:
                     query=query,
                     context_text=context_text,
                     candidate_answer=candidate_answer,
+                    answer_contract=answer_contract.to_prompt(),
                 ),
                 generation_config=verification_config,
             )
@@ -352,7 +463,10 @@ class RagAnswerService:
             )
 
         try:
-            parsed = self._answer_verifier.parse(generation_result.content)
+            parsed = self._answer_verifier.parse(
+                generation_result.content,
+                candidate_answer=candidate_answer,
+            )
         except AnswerVerificationParseError as error:
             reason = str(error)
             assessment = self._evidence_confidence_evaluator.assess_verification_failure(
@@ -383,7 +497,42 @@ class RagAnswerService:
                 ),
             )
 
+        contract_validation = self._answer_contract_validator.validate(
+            parsed.answer,
+            answer_contract,
+        )
+        if not contract_validation.is_valid:
+            reason = f"回答契約違反: {' '.join(contract_validation.issues)}"
+            assessment = self._evidence_confidence_evaluator.assess_verification_failure(
+                previous_assessment,
+                reason=reason,
+            )
+            return _VerificationOutcome(
+                answer=NO_EVIDENCE_ANSWER,
+                assessment=assessment,
+                verification=RagAnswerVerification(
+                    succeeded=True,
+                    verdict=parsed.verdict,
+                    answer=parsed.answer,
+                    reason=reason,
+                    model=generation_result.model or self._generation_model,
+                    finish_reason=generation_result.finish_reason,
+                    request_id=generation_result.request_id,
+                    usage=generation_result.usage,
+                    elapsed_seconds=generation_result.elapsed_seconds,
+                ),
+                usage=generation_result.usage,
+                elapsed_seconds=generation_result.elapsed_seconds,
+                issues=(
+                    RagIssue(
+                        issue_type="answer_contract_violation",
+                        message=reason,
+                    ),
+                ),
+            )
+
         assessment = self._evidence_confidence_evaluator.assess_verified_answer(
+            query=query,
             verdict=parsed.verdict,
             answer=parsed.answer,
             reason=parsed.reason,
@@ -434,6 +583,7 @@ class RagAnswerService:
         generation_succeeded: bool,
         prompt_id: str,
         prompt_sha256: str,
+        answer_contract: AnswerContract,
         usage: TokenUsage | None = None,
         issues: tuple[RagIssue, ...] = (),
         generation_model: str = "",
@@ -467,6 +617,8 @@ class RagAnswerService:
             generation_model=generation_model or self._generation_model,
             prompt_id=prompt_id,
             prompt_sha256=prompt_sha256,
+            answer_contract_policy_id=ANSWER_CONTRACT_POLICY_ID,
+            answer_contract=answer_contract.to_metadata(),
             timing=RagTiming(
                 retrieval_seconds=retrieval_seconds,
                 context_build_seconds=context_build_seconds,
@@ -495,6 +647,15 @@ def _empty_validation() -> CitationValidation:
     )
 
 
+def _deterministic_answer(contexts: tuple[RagContext, ...]) -> tuple[str, str] | None:
+    for context in contexts:
+        operation = context.metadata.get("deterministic_operation")
+        answer = context.metadata.get("deterministic_answer")
+        if isinstance(operation, str) and isinstance(answer, str) and answer.strip() != "":
+            return answer.strip(), context.source_id
+    return None
+
+
 def _generation_issue_type(error: GenerationClientError) -> str:
     name = type(error).__name__.lower()
     if "timeout" in name:
@@ -521,6 +682,8 @@ def _no_context_assessment() -> RagEvidenceAssessment:
 def _confidence_issue_type(assessment: RagEvidenceAssessment) -> str:
     if assessment.stage == "reasoning_requirement":
         return "unverified_reasoning"
+    if assessment.stage == "evidence_completeness":
+        return "incomplete_evidence"
     return "low_source_confidence"
 
 

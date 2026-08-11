@@ -40,8 +40,8 @@ def save_submission_result(
 
 
 def _validate_output_paths(output_csv: Path, zip_output: Path, run_dir: Path) -> None:
-    if output_csv.name != PREDICTIONS_FILE_NAME:
-        raise SubmissionOutputError("提出CSVのファイル名はpredictions.csvにしてください。")
+    if output_csv.suffix.lower() != ".csv":
+        raise SubmissionOutputError("提出CSVの出力先には.csvファイルを指定してください。")
     if _ZIP_FILE_NAME_PATTERN.fullmatch(zip_output.name) is None:
         raise SubmissionOutputError(
             "提出zip名には英数字、アンダースコア、ハイフンだけを使用してください。"

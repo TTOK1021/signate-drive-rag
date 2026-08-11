@@ -23,6 +23,10 @@ from signate_drive_rag.ingestion.parsers.extraction_issue import (
     LOW_TEXT_CONTENT,
     extraction_issue,
 )
+from signate_drive_rag.ingestion.parsers.office_styles import (
+    attach_pptx_text_styles,
+    read_pptx_text_styles,
+)
 
 MIN_TEXT_CHARACTERS_PER_DOCUMENT = 20
 TITLE_LABELS = frozenset({"section_header", "title", "heading"})
@@ -57,7 +61,10 @@ class PptxParser:
                 _safe_message(str(error).replace(str(source_file.path), "<source>"))
             ) from error
         _raise_for_docling_failure(document, source_file.path)
-        units = _pptx_units(document)
+        units = attach_pptx_text_styles(
+            _pptx_units(document),
+            read_pptx_text_styles(source_file.path),
+        )
         issues = _document_issues(document, units)
         return ExtractedDocument(
             source_file=source_file,

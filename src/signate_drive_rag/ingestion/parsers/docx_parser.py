@@ -16,6 +16,10 @@ from signate_drive_rag.ingestion.parsers.extraction_issue import (
     DOCUMENT_HAS_NO_TEXT,
     extraction_issue,
 )
+from signate_drive_rag.ingestion.parsers.office_styles import (
+    attach_docx_text_styles,
+    read_docx_text_styles,
+)
 
 HEADING_LABELS = frozenset({"section_header", "title", "heading"})
 PARAGRAPH_LABELS = frozenset({"text", "paragraph"})
@@ -54,7 +58,10 @@ class DocxParser:
                 _safe_message(str(error).replace(str(source_file.path), "<source>"))
             ) from error
         _raise_for_docling_failure(document, source_file.path)
-        units = _docx_units(document)
+        units = attach_docx_text_styles(
+            _docx_units(document),
+            read_docx_text_styles(source_file.path),
+        )
         issues = _document_issues(units)
         return ExtractedDocument(
             source_file=source_file,

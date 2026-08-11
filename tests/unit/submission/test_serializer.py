@@ -16,9 +16,9 @@ from signate_drive_rag.submission import (
 def test_save_submission_result_writes_headerless_csv_zip_and_audit_files(
     tmp_path: Path,
 ) -> None:
-    """提出CSV・zipと監査成果物を決定的な形式で保存する。"""
+    """任意名の提出CSV・zipと監査成果物を決定的な形式で保存する。"""
     result = _submission_result()
-    output_csv = tmp_path / "predictions.csv"
+    output_csv = tmp_path / "predictions-rerank-v4.csv"
     zip_output = tmp_path / "baseline_submission.zip"
     run_dir = tmp_path / "run"
 

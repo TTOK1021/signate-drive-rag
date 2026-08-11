@@ -48,6 +48,36 @@ def test_build_embedding_inputs_supports_content_only_profile() -> None:
     assert inputs[0].text == "abc\ndef"
 
 
+def test_build_embedding_inputs_includes_searchable_style_metadata() -> None:
+    """Officeの強調文字列と色をDense検索用文脈へ含める。"""
+    styled_chunk = RetrievalChunk(
+        chunk_id="styled",
+        relative_path="資料/提案書.pptx",
+        parser_name="docling_pptx",
+        unit_type="pptx_slide_text",
+        text="重要項目",
+        locator="slide:7/item:2",
+        source_unit_indices=(0,),
+        chunk_index=0,
+        metadata={
+            "styled_text": [
+                {
+                    "text": "重要項目",
+                    "font_color_name": "red",
+                }
+            ]
+        },
+    )
+
+    inputs = build_embedding_inputs(
+        (styled_chunk,),
+        profile="contextual_v1",
+        token_counter=len,
+    )
+
+    assert "styled_text: 重要項目 red" in inputs[0].text
+
+
 def test_build_embedding_inputs_rejects_absolute_relative_path() -> None:
     """絶対パスが混入したチャンクは成果物へ進めない。"""
     bad_chunk = RetrievalChunk(

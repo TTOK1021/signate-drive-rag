@@ -38,6 +38,8 @@ class _FormattedCell:
     text: str
     has_formula: bool
     has_missing_formula_cache: bool
+    font_color: str | None
+    fill_color: str | None
 
 
 def build_xlsx_row_block_units(
@@ -88,6 +90,8 @@ def _format_cell(cell: SpreadsheetCell, formulas: dict[str, str]) -> _FormattedC
             text=format_spreadsheet_value(value),
             has_formula=False,
             has_missing_formula_cache=False,
+            font_color=cell.font_color,
+            fill_color=cell.fill_color,
         )
     return _FormattedCell(
         row_number=row_number,
@@ -96,6 +100,8 @@ def _format_cell(cell: SpreadsheetCell, formulas: dict[str, str]) -> _FormattedC
         text=format_formula_value(value, formula),
         has_formula=True,
         has_missing_formula_cache=format_spreadsheet_value(value) == "",
+        font_color=cell.font_color,
+        fill_color=cell.fill_color,
     )
 
 
@@ -207,6 +213,14 @@ def _row_block_unit(
     merged_ranges = _intersecting_ranges(sheet.merged_ranges, range_text)
     if merged_ranges:
         lines.append(f"結合セル: {', '.join(merged_ranges)}")
+    styled_cells = _styled_cells(rows, start_column, end_column)
+    if styled_cells:
+        lines.append("書式付きセル:")
+        lines.extend(
+            f"{item['coordinate']}: {item['text']} "
+            f"[文字色={item['font_color'] or ''}, 塗りつぶし={item['fill_color'] or ''}]"
+            for item in styled_cells
+        )
     text = "\n".join(lines)
     hidden_columns = tuple(
         column for column in sheet.hidden_columns if start_column <= column <= end_column
@@ -249,6 +263,7 @@ def _row_block_unit(
         ),
         "values": _json_list(_row_values(rows[0], start_column, end_column)),
         "logical_row_number": start_row,
+        "styled_cells": cast(JsonValue, styled_cells),
         "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
     if table is not None:
@@ -274,6 +289,27 @@ def _row_values(row: list[_FormattedCell], start_column: int, end_column: int) -
     return [
         escape_table_value(text_by_column.get(column_number, ""))
         for column_number in range(start_column, end_column + 1)
+    ]
+
+
+def _styled_cells(
+    rows: list[list[_FormattedCell]],
+    start_column: int,
+    end_column: int,
+) -> list[dict[str, str | None]]:
+    """検索時に色指定と本文を結び付けられるセルだけを保持する。"""
+    return [
+        {
+            "coordinate": cell.coordinate,
+            "text": cell.text,
+            "font_color": cell.font_color,
+            "fill_color": cell.fill_color,
+        }
+        for row in rows
+        for cell in row
+        if start_column <= cell.column_number <= end_column
+        and cell.text != ""
+        and (cell.font_color is not None or cell.fill_color is not None)
     ]
 
 

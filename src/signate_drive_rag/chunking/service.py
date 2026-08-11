@@ -20,6 +20,10 @@ from signate_drive_rag.domain.extracted_document import JsonValue
 DEFAULT_MAX_CHARS = 4_000
 DEFAULT_OVERLAP_CHARS = 200
 DEFAULT_TABLE_MAX_ROWS = 25
+PREVIOUS_CONTEXT_METADATA_KEY = "previous_context"
+PREVIOUS_CONTEXT_MAX_CHARACTERS = 500
+PAIRED_CONTEXT_METADATA_KEY = "paired_context"
+PAIRED_CONTEXT_MAX_CHARACTERS = 4_000
 
 ISSUE_TYPES = (
     "source_document_has_no_units",
@@ -166,7 +170,8 @@ class ChunkingService:
                         locator=chunk.locator,
                     )
                 )
-        return chunks, issues
+        enriched_chunks = _attach_previous_structural_context(chunks)
+        return _attach_notebook_code_context(enriched_chunks), issues
 
     def _chunk_unit(
         self,
@@ -538,6 +543,153 @@ def generate_chunk_id(
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _attach_previous_structural_context(
+    chunks: list[RetrievalChunk],
+) -> list[RetrievalChunk]:
+    """構造情報がないチャンクだけへ、直前の見出し相当チャンクを紐付ける。"""
+    enriched: list[RetrievalChunk] = []
+    for position, chunk in enumerate(chunks):
+        if position == 0 or _has_structural_metadata(chunk.metadata):
+            enriched.append(chunk)
+            continue
+        previous = chunks[position - 1]
+        if not _is_structural_chunk(previous):
+            enriched.append(chunk)
+            continue
+        metadata = dict(chunk.metadata)
+        metadata[PREVIOUS_CONTEXT_METADATA_KEY] = {
+            "chunk_id": previous.chunk_id,
+            "locator": previous.locator,
+            "unit_type": previous.unit_type,
+            "heading_path": previous.metadata.get("heading_path", []),
+            "text": previous.text[:PREVIOUS_CONTEXT_MAX_CHARACTERS],
+        }
+        enriched.append(
+            RetrievalChunk(
+                chunk_id=chunk.chunk_id,
+                relative_path=chunk.relative_path,
+                parser_name=chunk.parser_name,
+                unit_type=chunk.unit_type,
+                text=chunk.text,
+                locator=chunk.locator,
+                source_unit_indices=chunk.source_unit_indices,
+                chunk_index=chunk.chunk_index,
+                metadata=metadata,
+            )
+        )
+    return enriched
+
+
+def _attach_notebook_code_context(
+    chunks: list[RetrievalChunk],
+) -> list[RetrievalChunk]:
+    """Notebook出力へ、同じセルから生成されたコードだけを紐付ける。"""
+    code_chunks_by_cell: dict[int, list[RetrievalChunk]] = {}
+    for chunk in chunks:
+        cell_index = _notebook_cell_index(chunk)
+        if (
+            cell_index is not None
+            and chunk.parser_name == "notebook"
+            and chunk.metadata.get("cell_type") == "code"
+        ):
+            code_chunks_by_cell.setdefault(cell_index, []).append(chunk)
+
+    enriched: list[RetrievalChunk] = []
+    for chunk in chunks:
+        cell_index = _notebook_cell_index(chunk)
+        code_chunks = code_chunks_by_cell.get(cell_index, []) if cell_index is not None else []
+        if (
+            chunk.parser_name != "notebook"
+            or chunk.unit_type != "notebook_output"
+            or not code_chunks
+        ):
+            enriched.append(chunk)
+            continue
+
+        ordered_code_chunks = sorted(code_chunks, key=lambda item: item.chunk_index)
+        code_text = _merge_split_chunks(ordered_code_chunks)
+        metadata = dict(chunk.metadata)
+        metadata[PAIRED_CONTEXT_METADATA_KEY] = {
+            "chunk_ids": [code_chunk.chunk_id for code_chunk in ordered_code_chunks],
+            "locator": ordered_code_chunks[0].locator,
+            "unit_type": ordered_code_chunks[0].unit_type,
+            "text": _limit_paired_context(code_text),
+        }
+        enriched.append(_replace_chunk_metadata(chunk, metadata))
+    return enriched
+
+
+def _notebook_cell_index(chunk: RetrievalChunk) -> int | None:
+    value = chunk.metadata.get("cell_index")
+    return value if type(value) is int else None
+
+
+def _merge_split_chunks(chunks: list[RetrievalChunk]) -> str:
+    """overlapを含む分割チャンクから、対応セルのコードを重複なく復元する。"""
+    merged = ""
+    covered_end = 0
+    for chunk in chunks:
+        start = chunk.metadata.get("start_character")
+        if type(start) is not int or start < 0:
+            if merged and chunk.text:
+                merged += "\n"
+            merged += chunk.text
+            covered_end = len(merged)
+            continue
+        overlap = max(covered_end - start, 0)
+        if overlap < len(chunk.text):
+            merged += chunk.text[overlap:]
+        covered_end = max(covered_end, start + len(chunk.text))
+    return merged
+
+
+def _limit_paired_context(text: str) -> str:
+    if len(text) <= PAIRED_CONTEXT_MAX_CHARACTERS:
+        return text
+    marker = "\n...(中間省略)...\n"
+    remaining = PAIRED_CONTEXT_MAX_CHARACTERS - len(marker)
+    head_length = remaining // 2
+    return f"{text[:head_length]}{marker}{text[-(remaining - head_length) :]}"
+
+
+def _replace_chunk_metadata(
+    chunk: RetrievalChunk,
+    metadata: dict[str, JsonValue],
+) -> RetrievalChunk:
+    return RetrievalChunk(
+        chunk_id=chunk.chunk_id,
+        relative_path=chunk.relative_path,
+        parser_name=chunk.parser_name,
+        unit_type=chunk.unit_type,
+        text=chunk.text,
+        locator=chunk.locator,
+        source_unit_indices=chunk.source_unit_indices,
+        chunk_index=chunk.chunk_index,
+        metadata=metadata,
+    )
+
+
+def _has_structural_metadata(metadata: dict[str, JsonValue]) -> bool:
+    heading_path = metadata.get("heading_path")
+    if isinstance(heading_path, list) and any(
+        isinstance(heading, str) and heading.strip() for heading in heading_path
+    ):
+        return True
+    return any(
+        isinstance(metadata.get(key), str) and bool(str(metadata[key]).strip())
+        for key in ("heading", "slide_title", "sheet_name", "section_title")
+    )
+
+
+def _is_structural_chunk(chunk: RetrievalChunk) -> bool:
+    if _has_structural_metadata(chunk.metadata):
+        return True
+    if "heading" in chunk.unit_type or "title" in chunk.unit_type:
+        return True
+    first_line = chunk.text.lstrip().splitlines()[0] if chunk.text.strip() else ""
+    return first_line.startswith("#")
 
 
 def _unit_metadata(

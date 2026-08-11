@@ -34,6 +34,7 @@ logs/*
 # 提出物
 predictions.csv
 evaluation/submit/*.csv
+*.csv
 *.zip
 
 # OS

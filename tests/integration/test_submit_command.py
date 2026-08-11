@@ -33,15 +33,18 @@ def test_submit_command_generates_competition_artifacts(
         encoding="utf-8",
     )
     runtime = rag_runtime_factory(retriever_name="dense")
-    monkeypatch.setattr(
-        cli,
-        "_create_rag_runtime",
-        lambda **kwargs: (runtime.service, runtime.client),
-    )
+    runtime_options: dict[str, Any] = {}
+
+    def create_runtime(**kwargs: Any) -> tuple[Any, Any]:
+        runtime_options.update(kwargs)
+        return runtime.service, runtime.client
+
+    monkeypatch.setattr(cli, "_create_rag_runtime", create_runtime)
     monkeypatch.setattr(cli, "LocalLlmTokenCounter", lambda _: CharacterTokenCounter())
     output_csv = tmp_path / "predictions.csv"
     zip_output = tmp_path / "test_submission.zip"
     run_dir = tmp_path / "run"
+    relation_graph_dir = tmp_path / "relation-graph"
 
     result = runner.invoke(
         cli.app,
@@ -49,12 +52,18 @@ def test_submit_command_generates_competition_artifacts(
             "submit",
             "--questions",
             str(questions_path),
+            "--retriever",
+            "hybrid-rerank",
             "--output",
             str(output_csv),
             "--zip-output",
             str(zip_output),
             "--run-dir",
             str(run_dir),
+            "--relation-graph-dir",
+            str(relation_graph_dir),
+            "--evidence-completeness-threshold",
+            "0.7",
         ],
     )
 
@@ -77,10 +86,15 @@ def test_submit_command_generates_competition_artifacts(
     assert manifest["prompt_id"] == "competition_answer_v1"
     assert manifest["prompt_sha256"]
     assert manifest["answer_token_upper_bound"] == "llm-tokenizer"
-    assert manifest["evidence_confidence_policy"] == "source_alignment_and_semantic_verification_v2"
-    assert manifest["answer_verifier_prompt_id"] == "answer_verifier_v1"
+    assert manifest["evidence_confidence_policy"] == "source_alignment_and_semantic_verification_v3"
+    assert manifest["evidence_completeness_policy"] == "source_answer_relation_v1"
+    assert manifest["answer_verifier_prompt_id"] == "answer_verifier_v3"
     assert manifest["answer_verifier_prompt_sha256"]
+    assert manifest["relation_graph_dir"] == relation_graph_dir.as_posix()
     assert manifest["parameters"]["max_tokens"] == 256
+    assert manifest["parameters"]["evidence_completeness_threshold"] == 0.7
+    assert runtime_options["evidence_completeness_threshold"] == 0.7
+    assert runtime_options["relation_graph_dir"] == relation_graph_dir
     answer_record = json.loads(
         (run_dir / "answers.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )

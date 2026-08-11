@@ -3,8 +3,8 @@
 import importlib.util
 import re
 import zipfile
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -69,6 +69,8 @@ class SheetInspection:
     tables: tuple[XlsxTableInfo, ...]
     hidden_rows: tuple[int, ...]
     hidden_columns: tuple[int, ...]
+    auto_filter: dict[str, JsonValue] = field(default_factory=dict)
+    pivot_tables: tuple[dict[str, JsonValue], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +98,8 @@ class SpreadsheetCell:
     column_number: int
     coordinate: str
     value: object
+    font_color: str | None = None
+    fill_color: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,13 +188,13 @@ class OpenpyxlWorkbookAdapter:
             worksheet = workbook[sheet_name]
             max_column = inspection.max_column or 1
             max_row = inspection.max_row or 1
-            for row_number, row_values in enumerate(
+            for row_number, row_cells in enumerate(
                 worksheet.iter_rows(
                     min_row=1,
                     max_row=max_row,
                     min_col=1,
                     max_col=max_column,
-                    values_only=True,
+                    values_only=False,
                 ),
                 start=1,
             ):
@@ -202,9 +206,11 @@ class OpenpyxlWorkbookAdapter:
                             row_number=row_number,
                             column_number=column_number,
                             coordinate=f"{column_letter(column_number)}{row_number}",
-                            value=value,
+                            value=cell.value,
+                            font_color=_cell_font_color(cell),
+                            fill_color=_cell_fill_color(cell),
                         )
-                        for column_number, value in enumerate(row_values, start=1)
+                        for column_number, cell in enumerate(row_cells, start=1)
                     ),
                 )
         finally:
@@ -228,6 +234,8 @@ class _SheetMetadata:
     tables: tuple[XlsxTableInfo, ...]
     hidden_rows: tuple[int, ...]
     hidden_columns: tuple[int, ...]
+    auto_filter: dict[str, JsonValue]
+    pivot_tables: tuple[dict[str, JsonValue], ...]
 
 
 def _inspect_ooxml_container(source_path: Path, options: XlsxParserOptions) -> _ZipStatistics:
@@ -330,6 +338,8 @@ def _collect_formulas_and_sheet_metrics(
                     tables=(),
                     hidden_rows=(),
                     hidden_columns=(),
+                    auto_filter={},
+                    pivot_tables=(),
                 )
             )
         return formulas, tuple(sheets)
@@ -372,10 +382,220 @@ def _collect_workbook_metadata(
                         if bool(getattr(dimension, "hidden", False))
                     )
                 ),
+                auto_filter=_auto_filter_info(worksheet),
+                pivot_tables=_pivot_table_info(worksheet),
             )
         return metadata_by_sheet, _defined_names(workbook)
     finally:
         workbook.close()
+
+
+def _auto_filter_info(worksheet: Any) -> dict[str, JsonValue]:
+    """AutoFilterの範囲と条件を外部ライブラリ型から切り離す。"""
+    auto_filter = getattr(worksheet, "auto_filter", None)
+    reference = getattr(auto_filter, "ref", None)
+    filter_columns = getattr(auto_filter, "filterColumn", ()) or ()
+    boundaries = None if reference is None else range_boundaries(str(reference))
+    columns: list[JsonValue] = []
+    for filter_column in filter_columns:
+        criteria: list[JsonValue] = []
+        filters = getattr(filter_column, "filters", None)
+        for value in getattr(filters, "filter", ()) or ():
+            criteria.append({"operator": "equal", "value": str(value)})
+        custom_filters = getattr(getattr(filter_column, "customFilters", None), "customFilter", ())
+        for custom_filter in custom_filters or ():
+            criteria.append(
+                {
+                    "operator": str(getattr(custom_filter, "operator", "equal")),
+                    "value": str(getattr(custom_filter, "val", "")),
+                }
+            )
+        dynamic_filter = getattr(filter_column, "dynamicFilter", None)
+        if dynamic_filter is not None:
+            criteria.append(
+                {
+                    "operator": "dynamic",
+                    "type": str(getattr(dynamic_filter, "type", "")),
+                    "value": _json_scalar(getattr(dynamic_filter, "val", None)),
+                }
+            )
+        column_id = int(getattr(filter_column, "colId", 0))
+        column_name: JsonValue = None
+        if boundaries is not None:
+            min_column, min_row, max_column, _max_row = boundaries
+            absolute_column = min_column + column_id
+            if absolute_column <= max_column:
+                column_name = _json_scalar(
+                    worksheet.cell(row=min_row, column=absolute_column).value
+                )
+        columns.append(
+            {
+                "column_id": column_id,
+                "column_name": column_name,
+                "criteria": criteria,
+            }
+        )
+    if reference is None and not columns:
+        return {}
+    return {
+        "range": None if reference is None else str(reference),
+        "columns": columns,
+    }
+
+
+def _pivot_table_info(worksheet: Any) -> tuple[dict[str, JsonValue], ...]:
+    """Pivot定義のフィールド関係を安定したJSON互換情報へ変換する。"""
+    pivot_tables = getattr(worksheet, "_pivots", ()) or ()
+    records: list[dict[str, JsonValue]] = []
+    for pivot in pivot_tables:
+        cache = getattr(pivot, "cache", None) or getattr(pivot, "cacheDefinition", None)
+        cache_field_objects = tuple(getattr(cache, "cacheFields", ()) or ())
+        cache_fields = tuple(str(getattr(field, "name", "")) for field in cache_field_objects)
+        cache_values = tuple(
+            tuple(
+                _json_scalar(getattr(item, "v", None))
+                for item in getattr(getattr(field, "sharedItems", None), "_fields", ()) or ()
+            )
+            for field in cache_field_objects
+        )
+        location = getattr(getattr(pivot, "location", None), "ref", None)
+        source = getattr(getattr(cache, "cacheSource", None), "worksheetSource", None)
+        records.append(
+            {
+                "name": str(getattr(pivot, "name", "")),
+                "cache_id": _json_scalar(getattr(pivot, "cacheId", None)),
+                "range": None if location is None else str(location),
+                "source_sheet": _json_scalar(getattr(source, "sheet", None)),
+                "source_range": _json_scalar(getattr(source, "ref", None)),
+                "row_fields": _pivot_fields(getattr(pivot, "rowFields", None), cache_fields),
+                "column_fields": _pivot_fields(getattr(pivot, "colFields", None), cache_fields),
+                "page_fields": _pivot_page_fields(
+                    getattr(pivot, "pageFields", None),
+                    cache_fields,
+                    cache_values,
+                    tuple(getattr(pivot, "pivotFields", ()) or ()),
+                ),
+                "data_fields": _pivot_data_fields(getattr(pivot, "dataFields", None), cache_fields),
+            }
+        )
+    return tuple(sorted(records, key=lambda item: str(item.get("name", ""))))
+
+
+def _pivot_fields(container: Any, cache_fields: tuple[str, ...]) -> list[JsonValue]:
+    fields = _pivot_sequence(container, "field")
+    return [
+        {
+            "field_index": int(getattr(field, "x", -1)),
+            "field_name": _pivot_field_name(int(getattr(field, "x", -1)), cache_fields),
+        }
+        for field in fields
+    ]
+
+
+def _pivot_page_fields(
+    container: Any,
+    cache_fields: tuple[str, ...],
+    cache_values: tuple[tuple[JsonValue, ...], ...],
+    pivot_fields: tuple[Any, ...],
+) -> list[JsonValue]:
+    fields = _pivot_sequence(container, "pageField")
+    return [
+        {
+            "field_index": int(getattr(field, "fld", -1)),
+            "field_name": _pivot_field_name(int(getattr(field, "fld", -1)), cache_fields),
+            "selected_item": _json_scalar(getattr(field, "item", None)),
+            "selected_value": _pivot_selected_value(
+                field,
+                pivot_fields,
+                cache_values,
+            ),
+            "name": str(getattr(field, "name", "")),
+        }
+        for field in fields
+    ]
+
+
+def _pivot_data_fields(container: Any, cache_fields: tuple[str, ...]) -> list[JsonValue]:
+    fields = _pivot_sequence(container, "dataField")
+    return [
+        {
+            "field_index": int(getattr(field, "fld", -1)),
+            "field_name": _pivot_field_name(int(getattr(field, "fld", -1)), cache_fields),
+            "name": str(getattr(field, "name", "")),
+            "subtotal": str(getattr(field, "subtotal", "sum")),
+        }
+        for field in fields
+    ]
+
+
+def _pivot_field_name(index: int, cache_fields: tuple[str, ...]) -> str | None:
+    return cache_fields[index] if 0 <= index < len(cache_fields) else None
+
+
+def _pivot_selected_value(
+    page_field: Any,
+    pivot_fields: tuple[Any, ...],
+    cache_values: tuple[tuple[JsonValue, ...], ...],
+) -> JsonValue:
+    field_index = int(getattr(page_field, "fld", -1))
+    item_index = int(getattr(page_field, "item", -1))
+    if not 0 <= field_index < len(pivot_fields):
+        return None
+    pivot_items = tuple(getattr(pivot_fields[field_index], "items", ()) or ())
+    if not 0 <= item_index < len(pivot_items):
+        return None
+    cache_index = getattr(pivot_items[item_index], "x", None)
+    if type(cache_index) is not int or not 0 <= field_index < len(cache_values):
+        return None
+    values = cache_values[field_index]
+    return values[cache_index] if 0 <= cache_index < len(values) else None
+
+
+def _pivot_sequence(container: Any, nested_name: str) -> tuple[Any, ...]:
+    """openpyxlの版による直接配列とラッパー型の差を吸収する。"""
+    if container is None:
+        return ()
+    nested = getattr(container, nested_name, None)
+    if nested is not None:
+        return tuple(cast(Iterable[Any], nested))
+    if isinstance(container, Iterable) and not isinstance(container, str | bytes | dict):
+        return tuple(container)
+    return ()
+
+
+def _cell_font_color(cell: Any) -> str | None:
+    if not _cell_has_style(cell):
+        return None
+    descriptor = _color_descriptor(getattr(getattr(cell, "font", None), "color", None))
+    # 日付などの組み込み書式が持つ既定文字色は、ユーザーの強調指定ではない。
+    return None if descriptor == "theme:1" else descriptor
+
+
+def _cell_fill_color(cell: Any) -> str | None:
+    fill = getattr(cell, "fill", None)
+    if not _cell_has_style(cell) or not getattr(fill, "fill_type", None):
+        return None
+    return _color_descriptor(getattr(fill, "fgColor", None))
+
+
+def _cell_has_style(cell: Any) -> bool:
+    return bool(getattr(cell, "has_style", False))
+
+
+def _color_descriptor(color: Any) -> str | None:
+    if color is None:
+        return None
+    color_type = str(getattr(color, "type", ""))
+    value = getattr(color, color_type, None) if color_type else None
+    if value is None:
+        return None
+    return f"{color_type}:{value}"
+
+
+def _json_scalar(value: object) -> JsonValue:
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    return str(value)
 
 
 def _load_workbook(**kwargs: object) -> Any:
@@ -407,6 +627,8 @@ def _merge_sheet_inspection(
         tables=metadata_value.tables,
         hidden_rows=metadata_value.hidden_rows,
         hidden_columns=metadata_value.hidden_columns,
+        auto_filter=metadata_value.auto_filter,
+        pivot_tables=metadata_value.pivot_tables,
     )
 
 

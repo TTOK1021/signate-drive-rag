@@ -155,3 +155,66 @@ def test_prepare_ocr_models_command_writes_manifest_without_real_download(
         }
     ]
     assert "モデルファイル数: 1" in result.stdout
+
+
+def test_prepare_reranker_model_command_forwards_reproducible_options(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """モデル名とrevisionをローカル準備処理へ渡して結果を表示する。"""
+    calls: list[dict[str, object]] = []
+
+    def fake_prepare_reranker_model(
+        *,
+        model_name: str,
+        revision: str,
+        output_dir: Path,
+        overwrite: bool,
+    ) -> dict[str, object]:
+        calls.append(
+            {
+                "model_name": model_name,
+                "revision": revision,
+                "output_dir": output_dir,
+                "overwrite": overwrite,
+            }
+        )
+        return {
+            "model_name": model_name,
+            "resolved_revision": "c" * 40,
+            "file_count": 3,
+            "total_size_bytes": 123,
+        }
+
+    monkeypatch.setattr(
+        cli_module,
+        "prepare_reranker_model",
+        fake_prepare_reranker_model,
+    )
+    output_dir = tmp_path / "reranker"
+
+    result = runner.invoke(
+        app,
+        [
+            "prepare-reranker-model",
+            "--model-name",
+            "test/reranker",
+            "--revision",
+            "release",
+            "--output-dir",
+            str(output_dir),
+            "--overwrite",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert calls == [
+        {
+            "model_name": "test/reranker",
+            "revision": "release",
+            "output_dir": output_dir,
+            "overwrite": True,
+        }
+    ]
+    assert "解決revision" in result.stdout
+    assert "ファイル数: 3" in result.stdout

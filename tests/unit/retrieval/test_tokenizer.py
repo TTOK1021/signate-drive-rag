@@ -82,6 +82,13 @@ def test_build_context_text_uses_selected_metadata_only_deterministically() -> N
             "heading_path": ["ignored"],
             "json_pointer": "/root/value",
             "cell_type": "markdown",
+            "styled_text": [
+                {
+                    "text": "重要項目",
+                    "font_color_name": "red",
+                    "highlight_color_name": "yellow",
+                }
+            ],
             "huge_values": ["本文を重複させない"],
         },
     )
@@ -93,5 +100,6 @@ def test_build_context_text_uses_selected_metadata_only_deterministically() -> N
     assert "headers=顧客名 契約金額" in context
     assert "json_pointer=/root/value" in context
     assert "cell_type=markdown" in context
+    assert "styled_text=重要項目 red yellow" in context
     assert "huge_values" not in context
     assert context == build_context_text(record)

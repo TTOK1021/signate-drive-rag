@@ -48,6 +48,18 @@ def test_prompt_builder_supports_short_competition_prompt() -> None:
     assert "根拠ID、不要な背景説明を出力しない" in prompt.system_prompt
 
 
+def test_prompt_builder_includes_query_derived_answer_contract() -> None:
+    """回答契約を未信頼資料より前の質問指示として埋め込む。"""
+    prompt = RagPromptBuilder().build(
+        query="対象をすべて答えてください",
+        context_text="[S1]\n対象A、対象B",
+        answer_contract="形式: 省略しない一覧\n全件列挙: 必須",
+    )
+
+    assert "回答契約:\n形式: 省略しない一覧" in prompt.user_prompt
+    assert prompt.user_prompt.index("回答契約:") < prompt.user_prompt.index("<references>")
+
+
 def test_prompt_builder_hash_matches_versioned_manifest() -> None:
     """プロンプト本文の決定的hashがmanifestと一致する。"""
     builder = RagPromptBuilder()

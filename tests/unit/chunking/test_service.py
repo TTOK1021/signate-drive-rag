@@ -145,6 +145,115 @@ def test_chunking_service_chunks_notebook_cells_outputs_and_skips_empty() -> Non
     assert result.chunks[-1].metadata["output_index"] == 0
 
 
+def test_chunking_service_links_notebook_output_to_its_code_cell() -> None:
+    """Notebook出力へ同じcell_indexのコードだけを対応文脈として紐付ける。"""
+    result = ChunkingService(max_chars=100, overlap_chars=0).chunk(
+        [
+            document(
+                "analysis.ipynb",
+                parser_name="notebook",
+                units=(
+                    unit(
+                        "selected = frame[['Attr7']]\nprint(selected)",
+                        unit_type="notebook_cell",
+                        locator="cell:17",
+                        metadata={"cell_index": 17, "cell_type": "code"},
+                    ),
+                    unit(
+                        "Attr7\n0.25",
+                        unit_type="notebook_output",
+                        locator="cell:17/output:0",
+                        metadata={"cell_index": 17, "output_index": 0},
+                    ),
+                    unit(
+                        "別セルの出力",
+                        unit_type="notebook_output",
+                        locator="cell:18/output:0",
+                        metadata={"cell_index": 18, "output_index": 0},
+                    ),
+                ),
+            )
+        ]
+    )
+
+    paired_context = result.chunks[1].metadata["paired_context"]
+    assert isinstance(paired_context, dict)
+    assert paired_context["locator"] == "cell:17"
+    assert paired_context["text"] == "selected = frame[['Attr7']]\nprint(selected)"
+    assert "paired_context" not in result.chunks[2].metadata
+
+
+def test_chunking_service_reconstructs_split_code_for_notebook_output() -> None:
+    """分割されたコードセルを重複なく復元してNotebook出力へ紐付ける。"""
+    code = "selected_columns = ['Attr7', 'Attr10']\nprint(selected_columns)"
+    result = ChunkingService(max_chars=24, overlap_chars=6).chunk(
+        [
+            document(
+                "analysis.ipynb",
+                parser_name="notebook",
+                units=(
+                    unit(
+                        code,
+                        unit_type="notebook_cell",
+                        locator="cell:17",
+                        metadata={"cell_index": 17, "cell_type": "code"},
+                    ),
+                    unit(
+                        "['Attr7', 'Attr10']",
+                        unit_type="notebook_output",
+                        locator="cell:17/output:0",
+                        metadata={"cell_index": 17, "output_index": 0},
+                    ),
+                ),
+            )
+        ]
+    )
+
+    output_chunk = next(chunk for chunk in result.chunks if chunk.unit_type == "notebook_output")
+    paired_context = output_chunk.metadata["paired_context"]
+
+    assert isinstance(paired_context, dict)
+    assert paired_context["text"] == code
+
+
+def test_chunking_service_links_previous_heading_only_when_structure_is_missing() -> None:
+    """自身に構造情報がないチャンクだけへ、同一原本の直前見出しを紐付ける。"""
+    result = ChunkingService(max_chars=100, overlap_chars=0).chunk(
+        [
+            document(
+                "analysis.ipynb",
+                parser_name="notebook",
+                units=(
+                    unit(
+                        "## 1. データ概要",
+                        unit_type="notebook_cell",
+                        locator="cell:4",
+                        metadata={"cell_type": "markdown"},
+                    ),
+                    unit(
+                        "print(df.head())",
+                        unit_type="notebook_cell",
+                        locator="cell:5",
+                        metadata={"cell_type": "code"},
+                    ),
+                    unit(
+                        "本文",
+                        unit_type="notebook_cell",
+                        locator="cell:6",
+                        metadata={"heading_path": ["既存見出し"]},
+                    ),
+                ),
+            )
+        ]
+    )
+
+    previous_context = result.chunks[1].metadata["previous_context"]
+    assert isinstance(previous_context, dict)
+    assert previous_context["locator"] == "cell:4"
+    assert previous_context["text"] == "## 1. データ概要"
+    assert "previous_context" not in result.chunks[2].metadata
+
+
 def test_chunking_service_groups_table_rows_and_reduces_repeated_headers() -> None:
     """CSV・TSV行をまとめ、ヘッダーを1回だけ記載する。"""
     result = ChunkingService(max_chars=100, overlap_chars=0, table_max_rows=2).chunk(

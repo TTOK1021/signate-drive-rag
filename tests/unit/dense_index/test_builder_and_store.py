@@ -46,6 +46,7 @@ def _vector(text: str) -> np.ndarray:
 
 
 def _chunk(chunk_id: str, text: str, relative_path: str) -> RetrievalChunk:
+    suffix = "." + relative_path.rsplit(".", maxsplit=1)[-1].lower()
     return RetrievalChunk(
         chunk_id=chunk_id,
         relative_path=relative_path,
@@ -55,7 +56,7 @@ def _chunk(chunk_id: str, text: str, relative_path: str) -> RetrievalChunk:
         locator="line:1",
         source_unit_indices=(0,),
         chunk_index=0,
-        metadata={"suffix": ".txt"},
+        metadata={"suffix": suffix},
     )
 
 
@@ -125,6 +126,34 @@ def test_dense_index_builder_normalizes_vectors_before_indexing() -> None:
     indexed_vector = result.index.reconstruct(0)
 
     assert np.linalg.norm(indexed_vector) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_dense_index_builder_applies_shared_search_index_policy() -> None:
+    """BM25と同じ規則でlockファイルをvector登録対象外にする。"""
+    result = DenseIndexBuilder(FakeEmbeddingModel()).build(
+        (
+            _chunk("lock", "package data", "project/uv.lock"),
+            _chunk("text", "alpha text", "project/readme.txt"),
+        ),
+        source_sha256="sha",
+        model_manifest={},
+        embedding_profile="content_only",
+        batch_size=2,
+        allow_truncation=False,
+        strict=True,
+        resolved_device=_device(),
+    )
+
+    assert result.summary.chunk_count == 2
+    assert result.summary.indexed_vectors == 1
+    assert [payload.chunk_id for payload in result.payloads] == ["text"]
+    assert result.manifest["index_policy"] == {
+        "name": "search_index_v1",
+        "input_chunk_count": 2,
+        "indexed_chunk_count": 1,
+        "excluded_suffixes": [".lock"],
+        "excluded_by_reason": {"excluded_suffix": 1},
+    }
 
 
 def test_dense_index_builder_accepts_tied_self_search_result() -> None:

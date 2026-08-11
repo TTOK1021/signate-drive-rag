@@ -80,6 +80,10 @@ def _answer_record(answer: RagAnswer) -> dict[str, Any]:
             "finish_reason": answer.finish_reason,
             "request_id": answer.request_id,
         },
+        "answer_contract": {
+            "policy_id": answer.answer_contract_policy_id,
+            **answer.answer_contract,
+        },
         "timing": asdict(answer.timing),
         "retrieval_timing": {
             "seconds": answer.timing.retrieval_seconds,

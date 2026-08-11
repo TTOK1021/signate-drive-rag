@@ -31,6 +31,7 @@ from signate_drive_rag.embedding.models import (
     EmbeddingInput,
     ResolvedEmbeddingDevice,
 )
+from signate_drive_rag.retrieval.index_policy import select_search_index_chunks
 
 
 class DenseIndexBuilder:
@@ -57,8 +58,10 @@ class DenseIndexBuilder:
         if batch_size <= 0:
             raise ValueError("batch_sizeは1以上である必要があります。")
 
+        selection = select_search_index_chunks(chunks)
+        index_chunks = selection.chunks
         embedding_inputs = build_embedding_inputs(
-            chunks,
+            index_chunks,
             profile=embedding_profile,
             token_counter=self._embedding_model.count_tokens,
             progress_callback=lambda processed, total: _notify_progress(
@@ -124,19 +127,19 @@ class DenseIndexBuilder:
             progress_callback,
             stage="building_payloads",
             processed_items=0,
-            total_items=len(chunks),
+            total_items=len(index_chunks),
         )
         payloads = tuple(
             _payload_from_chunk(row_id=row_id, chunk=chunk, embedding_input=embedding_input)
             for row_id, (chunk, embedding_input) in enumerate(
-                zip(chunks, embedding_inputs, strict=True)
+                zip(index_chunks, embedding_inputs, strict=True)
             )
         )
         _notify_progress(
             progress_callback,
             stage="building_payloads",
             processed_items=len(payloads),
-            total_items=len(chunks),
+            total_items=len(index_chunks),
         )
         _notify_progress(
             progress_callback,
@@ -174,6 +177,7 @@ class DenseIndexBuilder:
             model_manifest=model_manifest,
             source_sha256=source_sha256,
             summary=summary,
+            index_policy=selection.to_manifest_record(),
         )
         build_state: dict[str, JsonValue] = {
             "schema_version": DENSE_INDEX_SCHEMA_VERSION,
@@ -181,6 +185,7 @@ class DenseIndexBuilder:
             "embedding_profile": embedding_profile,
             "completed": True,
             "processed_chunks": len(payloads),
+            "index_policy": selection.to_manifest_record(),
             "truncated_chunk_ids": cast(
                 JsonValue,
                 [embedding_input.chunk_id for embedding_input in too_long_inputs[:100]],
@@ -424,6 +429,7 @@ def _build_manifest(
     model_manifest: dict[str, Any],
     source_sha256: str,
     summary: DenseBuildSummary,
+    index_policy: dict[str, JsonValue],
 ) -> dict[str, JsonValue]:
     return {
         "schema_version": DENSE_INDEX_SCHEMA_VERSION,
@@ -448,6 +454,7 @@ def _build_manifest(
             "normalized": True,
         },
         "index": {"record_count": summary.indexed_vectors},
+        "index_policy": index_policy,
         "dependencies": _dependency_versions(),
     }
 

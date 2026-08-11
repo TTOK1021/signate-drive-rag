@@ -112,6 +112,8 @@ class RagEvidenceAssessment:
     required_hints: tuple[str, ...]
     matched_hints: tuple[str, ...]
     candidate_answer: str | None
+    completeness_score: float | None = None
+    completeness_signals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +146,8 @@ class RagAnswer:
     generation_model: str
     prompt_id: str
     prompt_sha256: str
+    answer_contract_policy_id: str
+    answer_contract: dict[str, JsonValue]
     timing: RagTiming
     usage: TokenUsage
     issues: tuple[RagIssue, ...]

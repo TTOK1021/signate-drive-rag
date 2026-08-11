@@ -2,15 +2,18 @@
 
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.table import Table
 
 from signate_drive_rag.ingestion.parsers.xlsx_adapter import (
     OpenpyxlWorkbookAdapter,
     XlsxParserOptions,
     XlsxWorkbookError,
+    _pivot_table_info,
 )
 
 
@@ -26,6 +29,10 @@ def make_workbook(path: Path) -> None:
     sheet.row_dimensions[2].hidden = True
     sheet.column_dimensions["B"].hidden = True
     sheet.add_table(Table(displayName="ScheduleTable", ref="A1:B2"))
+    sheet.auto_filter.ref = "A1:B2"
+    sheet.auto_filter.add_filter_column(1, ["日付"])
+    sheet["A2"].font = Font(color="FF0000")
+    sheet["A2"].fill = PatternFill(fill_type="solid", fgColor="FFFF00")
     hidden = workbook.create_sheet("非表示")
     hidden.sheet_state = "hidden"
     workbook.save(path)
@@ -48,6 +55,14 @@ def test_openpyxl_adapter_inspects_workbook_metadata(tmp_path: Path) -> None:
     assert inspection.sheets[0].tables[0].table_name == "ScheduleTable"
     assert inspection.sheets[0].hidden_rows == (2,)
     assert inspection.sheets[0].hidden_columns == (2,)
+    assert inspection.sheets[0].auto_filter["range"] == "A1:B2"
+    assert inspection.sheets[0].auto_filter["columns"] == [
+        {
+            "column_id": 1,
+            "column_name": "日付",
+            "criteria": [{"operator": "equal", "value": "日付"}],
+        }
+    ]
     assert inspection.sheets[1].sheet_state == "hidden"
 
 
@@ -64,6 +79,10 @@ def test_openpyxl_adapter_streams_cached_rows_without_modifying_source(tmp_path:
 
     assert rows[0].cells[0].coordinate == "A1"
     assert rows[1].cells[1].coordinate == "B2"
+    assert rows[1].cells[0].font_color is not None
+    assert rows[1].cells[0].font_color.endswith("FF0000")
+    assert rows[1].cells[0].fill_color is not None
+    assert rows[1].cells[0].fill_color.endswith("FFFF00")
     assert path.read_bytes() == before
 
 
@@ -103,3 +122,60 @@ def test_openpyxl_adapter_rejects_zip_safety_limits(tmp_path: Path) -> None:
     with pytest.raises(XlsxWorkbookError) as ratio_error:
         OpenpyxlWorkbookAdapter().inspect(path, XlsxParserOptions(max_compression_ratio=1.0))
     assert ratio_error.value.issue_type == "xlsx_compression_ratio_limit_exceeded"
+
+
+def test_openpyxl_adapter_normalizes_pivot_field_relationships() -> None:
+    """Pivotの行・ページ・値フィールドを列名へ解決してJSON互換にする。"""
+    pivot = SimpleNamespace(
+        name="PivotTable1",
+        cacheId=3,
+        location=SimpleNamespace(ref="A3:D8"),
+        cache=SimpleNamespace(
+            cacheFields=[
+                SimpleNamespace(
+                    name="Age",
+                    sharedItems=SimpleNamespace(
+                        _fields=[SimpleNamespace(v=30), SimpleNamespace(v=40)]
+                    ),
+                ),
+                SimpleNamespace(name="MonthlyIncome", sharedItems=None),
+            ],
+            cacheSource=SimpleNamespace(
+                worksheetSource=SimpleNamespace(sheet="train", ref="A1:B10")
+            ),
+        ),
+        pivotFields=[
+            SimpleNamespace(
+                items=[SimpleNamespace(x=0), SimpleNamespace(x=1), SimpleNamespace(x=None)]
+            ),
+            SimpleNamespace(items=[]),
+        ],
+        rowFields=[SimpleNamespace(x=0)],
+        colFields=[],
+        pageFields=[SimpleNamespace(fld=0, item=1, name="年齢条件")],
+        dataFields=[SimpleNamespace(fld=1, name="平均月収", subtotal="average")],
+    )
+    worksheet = SimpleNamespace(_pivots=[pivot])
+
+    records = _pivot_table_info(worksheet)
+
+    assert records[0]["row_fields"] == [{"field_index": 0, "field_name": "Age"}]
+    assert records[0]["page_fields"] == [
+        {
+            "field_index": 0,
+            "field_name": "Age",
+            "selected_item": 1,
+            "selected_value": 40,
+            "name": "年齢条件",
+        }
+    ]
+    assert records[0]["data_fields"] == [
+        {
+            "field_index": 1,
+            "field_name": "MonthlyIncome",
+            "name": "平均月収",
+            "subtotal": "average",
+        }
+    ]
+    assert records[0]["source_sheet"] == "train"
+    assert records[0]["source_range"] == "A1:B10"
